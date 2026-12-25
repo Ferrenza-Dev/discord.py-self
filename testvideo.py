@@ -1309,7 +1309,7 @@ async def cmd_join(ctx: commands.Context) -> None:
         return
     existing_vc = ctx.guild.voice_client
     if not _is_owner(ctx) and existing_vc is not None and existing_vc.channel is not None:
-        if _is_bot_playing_media(ctx.guild.id) or len(_vc_human_viewers(existing_vc.channel)) >= VOTE_MIN_VIEWERS:
+        if _is_bot_playing_media(ctx.guild) or len(_vc_human_viewers(existing_vc.channel)) >= VOTE_MIN_VIEWERS:
             await _send_control(
                 ctx,
                 title='Busy',
@@ -1576,7 +1576,7 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
             return
 
     vote_ctrl: _ControlMessage | None = None
-    if existing_vc is not None and existing_vc.channel is not None and _is_bot_playing_media(ctx.guild.id):
+    if existing_vc is not None and existing_vc.channel is not None and _is_bot_playing_media(ctx.guild):
         viewers = _vc_human_viewers(existing_vc.channel)
         if len(viewers) >= VOTE_MIN_VIEWERS:
             if not resolved_target:
@@ -1894,7 +1894,7 @@ async def cmd_cam(ctx: commands.Context, *, target: str = '') -> None:
             return
 
     vote_ctrl: _ControlMessage | None = None
-    if existing_vc is not None and existing_vc.channel is not None and _is_bot_playing_media(ctx.guild.id):
+    if existing_vc is not None and existing_vc.channel is not None and _is_bot_playing_media(ctx.guild):
         viewers = _vc_human_viewers(existing_vc.channel)
         if len(viewers) >= VOTE_MIN_VIEWERS:
             vote_ctrl = await _run_change_vote(
