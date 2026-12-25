@@ -529,7 +529,7 @@ class StreamClient(StreamProtocol):
             width=streamer.effective_width,
             height=streamer.effective_height,
             fps=max(1, int(round(streamer.effective_fps))),
-            max_bitrate_bps=opts.max_bitrate_kbps * 1000,
+            max_bitrate_bps=getattr(streamer, 'effective_max_bitrate_kbps', opts.max_bitrate_kbps) * 1000,
         )
         await self._set_audio_speaking(opts.include_audio, audio_target)
         probe = await self.loop.run_in_executor(None, streamer.start)
@@ -594,7 +594,7 @@ class StreamClient(StreamProtocol):
             width=streamer.effective_width,
             height=streamer.effective_height,
             fps=max(1, int(round(streamer.effective_fps))),
-            max_bitrate_bps=opts.max_bitrate_kbps * 1000,
+            max_bitrate_bps=getattr(streamer, 'effective_max_bitrate_kbps', opts.max_bitrate_kbps) * 1000,
         )
         has_audio = (probe.has_audio or bool(opts.audio_source)) and opts.include_audio
         await self._set_audio_speaking(has_audio, audio_target)

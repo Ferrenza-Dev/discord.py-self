@@ -115,6 +115,9 @@ STREAM_OPTIONS = discord.StreamOptions(
     single_process_av=True,
     audio_target=DEFAULT_AUDIO_TARGET,
     audio_visualizer=DEFAULT_AUDIO_VISUALIZER,
+    encoder_preset='superfast',
+    video_profile='main',
+    auto_bitrate=True,
 )
 
 bot = commands.Bot(
@@ -489,6 +492,9 @@ async def _prepare_stream(
             aspect_ratio=parsed_args.aspect_ratio,
             subtitle_path=subtitle_path,
             start_time_seconds=start_time_seconds,
+            encoder_preset=STREAM_OPTIONS.encoder_preset,
+            video_profile=STREAM_OPTIONS.video_profile,
+            auto_bitrate=parsed_args.preset is None,
         )
         return target, parsed_args.title or target, opts, False, None
 
@@ -521,6 +527,9 @@ async def _prepare_stream(
         aspect_ratio=parsed_args.aspect_ratio,
         subtitle_path=subtitle_path,
         start_time_seconds=None if resolved.get('is_live') else start_time_seconds,
+        encoder_preset=STREAM_OPTIONS.encoder_preset,
+        video_profile=STREAM_OPTIONS.video_profile,
+        auto_bitrate=parsed_args.preset is None,
     )
     return str(resolved['video_url']), parsed_args.title or str(resolved['title']), opts, True, resolved
 

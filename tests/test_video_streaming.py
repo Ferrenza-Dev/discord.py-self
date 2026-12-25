@@ -984,6 +984,31 @@ class VideoStreamingTests(unittest.TestCase):
             osn = struct.unpack_from('>H', plaintext, 4)[0]
             self.assertEqual(osn, expected_osn)
 
+    def test_superfast_main_and_auto_bitrate_scaling(self) -> None:
+        defaults = StreamOptions()
+        self.assertEqual(defaults.encoder_preset, 'superfast')
+        self.assertEqual(defaults.video_profile, 'main')
+        self.assertFalse(defaults.auto_bitrate)
+
+        sender = RtpMediaSender(object(), codec='H264', fps=60)
+        cases = (
+            (854, 480, 30.0, '1000k', '1600k'),
+            (1280, 720, 30.0, '2000k', '3200k'),
+            (1920, 1080, 25.0, '2800k', '4000k'),
+            (1920, 1080, 60.0, '3500k', '4500k'),
+        )
+        for w, h, fps, exp_br, exp_max in cases:
+            opts = StreamOptions(width=1920, height=1080, fps=60, match_source=True, auto_bitrate=True)
+            streamer = FFmpegMediaStreamer('https://example.com/live.m3u8', sender, opts)
+            streamer._apply_probe(MediaProbeInfo(has_video=True, has_audio=True, width=w, height=h, fps=fps))
+            cmd = streamer._build_video_cmd(is_network=True)
+            self.assertEqual(cmd[cmd.index('-preset') + 1], 'superfast')
+            self.assertEqual(cmd[cmd.index('-profile:v') + 1], 'main')
+            self.assertEqual(cmd[cmd.index('-bf') + 1], '0')
+            self.assertEqual(cmd[cmd.index('-b:v') + 1], exp_br)
+            self.assertEqual(cmd[cmd.index('-maxrate') + 1], exp_max)
+            self.assertEqual(cmd[cmd.index('-bufsize') + 1], exp_max)
+
 
 if __name__ == '__main__':
     unittest.main()

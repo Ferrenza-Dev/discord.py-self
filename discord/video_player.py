@@ -265,6 +265,18 @@ def _is_network_source(source: str) -> bool:
     return lower.startswith(_NETWORK_PREFIXES)
 
 
+def _recommended_bitrate_kbps(width: int, height: int, fps: float) -> Tuple[int, int]:
+    """Return balanced (target_kbps, max_kbps) for the effective output dimensions and FPS."""
+    px_per_sec = max(1, width) * max(1, height) * max(1.0, fps)
+    if px_per_sec <= 16_000_000:
+        return 1000, 1600
+    if px_per_sec <= 32_000_000:
+        return 2000, 3200
+    if px_per_sec <= 65_000_000:
+        return 2800, 4000
+    return 3500, 4500
+
+
 def _parse_fps(raw: Optional[str]) -> Optional[float]:
     if not raw or raw in ('0/0', 'N/A'):
         return None
@@ -321,11 +333,16 @@ class StreamOptions:
     aspect_ratio: Optional[str] = None
     subtitle_path: Optional[str] = None
     start_time_seconds: Optional[float] = None
+    encoder_preset: str = 'superfast'
+    video_profile: str = 'main'
+    auto_bitrate: bool = False
 
     def __post_init__(self) -> None:
         self.codec = normalize_video_codec(self.codec)
         self.audio_target = normalize_audio_target(self.audio_target)
         self.audio_visualizer = normalize_audio_visualizer(self.audio_visualizer)
+        self.encoder_preset = self.encoder_preset.strip() or 'superfast'
+        self.video_profile = self.video_profile.strip().lower() or 'main'
         if self.aspect_ratio is not None:
             _parse_aspect_ratio(self.aspect_ratio)
         if self.start_time_seconds is not None and self.start_time_seconds < 0:
@@ -1330,6 +1347,8 @@ class FFmpegMediaStreamer:
         self.effective_width: int = self.options.width
         self.effective_height: int = self.options.height
         self.effective_fps: float = float(self.options.fps)
+        self.effective_bitrate_kbps: int = self.options.bitrate_kbps
+        self.effective_max_bitrate_kbps: int = self.options.max_bitrate_kbps
         self._preserve_native_fps: bool = False
         self._audio_only_fallback: bool = False
 
@@ -1344,6 +1363,15 @@ class FFmpegMediaStreamer:
 
     def resume(self) -> None:
         self._pause_event.set()
+
+    def _effective_bitrates(self) -> Tuple[int, int]:
+        opts = self.options
+        if opts.auto_bitrate and not self._audio_only_fallback:
+            return _recommended_bitrate_kbps(self.effective_width, self.effective_height, self.effective_fps)
+        return opts.bitrate_kbps, opts.max_bitrate_kbps
+
+    def _update_effective_bitrates(self) -> None:
+        self.effective_bitrate_kbps, self.effective_max_bitrate_kbps = self._effective_bitrates()
 
     def _apply_probe(self, info: MediaProbeInfo) -> None:
         opts = self.options
@@ -1403,6 +1431,7 @@ class FFmpegMediaStreamer:
                 self.effective_fps = float(opts.fps)
         else:
             self.effective_fps = float(opts.fps)
+        self._update_effective_bitrates()
 
     def probe(self) -> MediaProbeInfo:
         """Probe the input source once and compute effective resolution and FPS."""
@@ -1566,6 +1595,8 @@ class FFmpegMediaStreamer:
             fps_arg = str(int(round(self.effective_fps)))
             args.extend(['-r', fps_arg])
 
+        target_br, max_br = self._effective_bitrates()
+        self.effective_bitrate_kbps, self.effective_max_bitrate_kbps = target_br, max_br
         if opts.codec == 'VP8':
             args.extend(
                 [
@@ -1580,11 +1611,11 @@ class FFmpegMediaStreamer:
                     '-error-resilient',
                     '1',
                     '-b:v',
-                    f'{opts.bitrate_kbps}k',
+                    f'{target_br}k',
                     '-maxrate',
-                    f'{opts.max_bitrate_kbps}k',
+                    f'{max_br}k',
                     '-bufsize',
-                    f'{opts.max_bitrate_kbps}k',
+                    f'{max_br}k',
                     '-g',
                     str(gop),
                     '-keyint_min',
@@ -1602,7 +1633,7 @@ class FFmpegMediaStreamer:
                 args.extend(
                     [
                         '-preset',
-                        'ultrafast',
+                        opts.encoder_preset,
                         '-tune',
                         'zerolatency',
                         '-x264-params',
@@ -1612,15 +1643,15 @@ class FFmpegMediaStreamer:
             args.extend(
                 [
                     '-profile:v',
-                    'baseline',
+                    opts.video_profile,
                     '-bf',
                     '0',
                     '-b:v',
-                    f'{opts.bitrate_kbps}k',
+                    f'{target_br}k',
                     '-maxrate',
-                    f'{opts.max_bitrate_kbps}k',
+                    f'{max_br}k',
                     '-bufsize',
-                    f'{opts.max_bitrate_kbps}k',
+                    f'{max_br}k',
                     '-g',
                     str(gop),
                     '-keyint_min',
