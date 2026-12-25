@@ -44,7 +44,7 @@ EMBED_COLOR_INFO = 0x5865F2
 EMBED_COLOR_OK = 0x57F287
 EMBED_COLOR_WARN = 0x99AAB5
 EMBED_COLOR_ERR = 0xED4245
-DEFAULT_FOOTER = 'Please be mindful to others when changing channels'
+DEFAULT_FOOTER = 'Respect other viewers before switching channels'
 ENGINE_WATERMARK = 'Ren Engine 1.1'
 DEFAULT_SLATE_FPS = 60
 DEFAULT_FADE_IN_SECONDS = 0.6
@@ -69,6 +69,58 @@ TV_CHANNELS: dict[str, tuple[str, str]] = {
     'cnas': ('Cartoon Network', 'https://cdn4.skygo.mn/live/disk1/Cartoon_Network/HLSv3-FTA/Cartoon_Network.m3u8'),
     'hbofamily': ('HBO Family', 'http://45.171.64.30:6060/play/a00k'),
     'nickelodeon': ('Nickelodeon', 'https://ma.anixa.tv/clips/stream/nickelodeon/playlist.php'),
+}
+TV_LOGOS: dict[str, str] = {
+    'sctv': 'https://upload.wikimedia.org/wikipedia/commons/1/1f/Logo_SCTV.png',
+    'rtv': 'https://upload.wikimedia.org/wikipedia/commons/9/93/Logo_RTV.png',
+    'tvri': (
+        'https://thumbor.prod.vidiocdn.com/F6W__Y0wn_7mFW0cOuz7mi7qjWU=/'
+        '230x230/filters:quality(70)/vidio-web-prod-livestreaming/uploads/'
+        'livestreaming/square_image/6441/528cc9.png'
+    ),
+    'antv': (
+        'https://thumbor.prod.vidiocdn.com/IRVkD3QGRzroJ4IZzXBpS-0MRls=/'
+        '230x230/filters:quality(70)/vidio-web-prod-livestreaming/uploads/'
+        'livestreaming/square_image/782/e1af8b.png'
+    ),
+    'cnn': 'https://i.imgur.com/o0DSsY1.png',
+    'tvone': (
+        'https://thumbor.prod.vidiocdn.com/APQ6a9vXvN6lU1zjeyL15IV_AJQ=/'
+        '230x230/filters:quality(70)/vidio-web-prod-livestreaming/uploads/'
+        'livestreaming/square_image/783/07750c.png'
+    ),
+    'metro': (
+        'https://thumbor.prod.vidiocdn.com/u0aa_S_rQeujrp5eR6LwXdertrI=/'
+        '230x230/filters:quality(70)/vidio-web-prod-livestreaming/uploads/'
+        'livestreaming/square_image/777/ea8483.png'
+    ),
+    'kompas': (
+        'https://thumbor.prod.vidiocdn.com/Pf8yLSfHEUZeRI9tUzLDR2U8Zow=/'
+        '230x230/filters:quality(70)/vidio-web-prod-livestreaming/uploads/'
+        'livestreaming/square_image/874/042ca3.png'
+    ),
+    'inews': (
+        'https://thumbor.prod.vidiocdn.com/wSfbef0k6V3fn7rnZa4azgVrLcM=/'
+        '230x230/filters:quality(70)/vidio-web-prod-livestreaming/uploads/'
+        'livestreaming/square_image/728/eb7747.png'
+    ),
+    'ntv': (
+        'https://thumbor.prod.vidiocdn.com/npPL9VlWMJ5owmeupR7ucPjdGl4=/'
+        '230x230/filters:quality(70)/vidio-web-prod-livestreaming/uploads/'
+        'livestreaming/square_image/7432/bfecbc.png'
+    ),
+    'cnas': (
+        'https://upload.wikimedia.org/wikipedia/commons/thumb/8/80/'
+        'Cartoon_Network_2010_logo.svg/960px-Cartoon_Network_2010_logo.svg.png'
+    ),
+    'hbofamily': (
+        'https://images.indihometv.com/images/channels/'
+        'imageCir_HBO-Familly-180x180_2025_11_05_11_14_46.jpg'
+    ),
+    'nickelodeon': (
+        'https://www.citypng.com/public/uploads/preview/'
+        'hd-nickelodeon-nick-splash-logo-icon-png-701751694710415awui6lgjdm.png?v=2025061816'
+    ),
 }
 DEFAULT_AUDIO_TARGET = os.environ.get('AUDIO_TARGET', 'stream').strip().lower() or 'stream'
 DEFAULT_RTCP_SR = os.environ.get('RTCP_SR', '1').strip().lower() not in ('0', 'false', 'no')
@@ -163,6 +215,7 @@ bot = commands.Bot(
 )
 active_streams: dict[int, discord.StreamClient] = {}
 active_sessions: dict[int, dict[str, object]] = {}
+pinned_voice: dict[int, dict[str, object]] = {}
 
 
 def _is_authorized(ctx: commands.Context) -> bool:
@@ -188,12 +241,15 @@ def _build_embed(
     description: str | None = None,
     color: int = EMBED_COLOR_INFO,
     footer: str | None = None,
+    thumbnail_url: str | None = None,
 ) -> dict[str, object]:
     embed: dict[str, object] = {'color': color}
     if title:
         embed['title'] = title[:256]
     if description:
         embed['description'] = description[:4096]
+    if thumbnail_url:
+        embed['thumbnail'] = {'url': thumbnail_url}
     if footer:
         embed['footer'] = {'text': footer[:2048]}
     return embed
@@ -238,6 +294,7 @@ class _ControlMessage:
         description: str | None = None,
         color: int = EMBED_COLOR_INFO,
         footer: str | None = None,
+        thumbnail_url: str | None = None,
     ) -> None:
         mention = f'<@{self._mention_id}>'
         base = _webhook_base_url()
@@ -245,7 +302,15 @@ class _ControlMessage:
             payload: dict[str, object] = {
                 'content': mention,
                 'allowed_mentions': {'users': [str(self._mention_id)]},
-                'embeds': [_build_embed(title=title, description=description, color=color, footer=footer)],
+                'embeds': [
+                    _build_embed(
+                        title=title,
+                        description=description,
+                        color=color,
+                        footer=footer,
+                        thumbnail_url=thumbnail_url,
+                    )
+                ],
             }
             res = await asyncio.to_thread(_webhook_request_sync, 'PATCH', f'{base}/messages/{self._webhook_msg_id}', payload)
             if res is not None:
@@ -261,6 +326,38 @@ class _ControlMessage:
             await self._fallback_msg.edit(content='\n'.join(text_parts)[:2000])
 
 
+async def _send_webhook_notice(
+    mention_id: int | None,
+    *,
+    title: str,
+    description: str,
+    color: int = EMBED_COLOR_INFO,
+    footer: str | None = None,
+    thumbnail_url: str | None = None,
+) -> None:
+    base = _webhook_base_url()
+    if not base:
+        return
+    payload: dict[str, object] = {
+        'username': WEBHOOK_USERNAME,
+        'embeds': [
+            _build_embed(
+                title=title,
+                description=description,
+                color=color,
+                footer=footer,
+                thumbnail_url=thumbnail_url,
+            )
+        ],
+    }
+    if mention_id is not None:
+        payload['content'] = f'<@{mention_id}>'
+        payload['allowed_mentions'] = {'users': [str(mention_id)]}
+    if WEBHOOK_AVATAR_URL:
+        payload['avatar_url'] = WEBHOOK_AVATAR_URL
+    await asyncio.to_thread(_webhook_request_sync, 'POST', f'{base}?wait=true', payload)
+
+
 async def _send_control(
     ctx: commands.Context,
     *,
@@ -268,6 +365,7 @@ async def _send_control(
     description: str | None = None,
     color: int = EMBED_COLOR_INFO,
     footer: str | None = None,
+    thumbnail_url: str | None = None,
 ) -> _ControlMessage:
     mention_id = ctx.author.id
     mention = f'<@{mention_id}>'
@@ -277,7 +375,15 @@ async def _send_control(
             'content': mention,
             'username': WEBHOOK_USERNAME,
             'allowed_mentions': {'users': [str(mention_id)]},
-            'embeds': [_build_embed(title=title, description=description, color=color, footer=footer)],
+            'embeds': [
+                _build_embed(
+                    title=title,
+                    description=description,
+                    color=color,
+                    footer=footer,
+                    thumbnail_url=thumbnail_url,
+                )
+            ],
         }
         if WEBHOOK_AVATAR_URL:
             payload['avatar_url'] = WEBHOOK_AVATAR_URL
@@ -294,6 +400,39 @@ async def _send_control(
         text_parts.append(f'-# {footer}')
     msg = await ctx.send('\n'.join(text_parts)[:2000])
     return _ControlMessage(mention_id=mention_id, fallback_msg=msg)
+
+
+def _get_tv_logo(target: str) -> str | None:
+    return TV_LOGOS.get(target.strip().lower())
+
+
+def _set_voice_pin(
+    guild_id: int,
+    channel_id: int,
+    owner_id: int,
+    *,
+    resume_live: bool = False,
+    was_standby: bool = False,
+    audio_target: str | None = None,
+) -> None:
+    existing = pinned_voice.get(guild_id)
+    if existing is None:
+        pinned_voice[guild_id] = {
+            'channel_id': channel_id,
+            'owner_id': owner_id,
+            'resume_live': resume_live,
+            'was_standby': was_standby,
+            'audio_target': audio_target or STREAM_OPTIONS.audio_target,
+            'recovering': False,
+            'last_attempt_mono': 0.0,
+        }
+        return
+    existing['channel_id'] = channel_id
+    existing['owner_id'] = owner_id
+    existing['resume_live'] = resume_live
+    existing['was_standby'] = was_standby
+    if audio_target is not None:
+        existing['audio_target'] = audio_target
 
 
 def _resolve_tv_channel(target: str) -> tuple[str, str] | None:
@@ -871,6 +1010,14 @@ async def cmd_join(ctx: commands.Context) -> None:
     vc = await _ensure_voice(ctx)
     if vc is None:
         return
+    existing_pin = pinned_voice.get(ctx.guild.id)
+    _set_voice_pin(
+        ctx.guild.id,
+        vc.channel.id,
+        ctx.author.id,
+        resume_live=bool(existing_pin.get('resume_live')) if existing_pin else False,
+        was_standby=bool(existing_pin.get('was_standby')) if existing_pin else False,
+    )
     await _send_control(
         ctx,
         title='Connected',
@@ -878,6 +1025,151 @@ async def cmd_join(ctx: commands.Context) -> None:
         color=EMBED_COLOR_OK,
         footer=DEFAULT_FOOTER,
     )
+
+
+async def _recover_voice_state(guild: discord.Guild, pin: dict[str, object], *, was_disconnect: bool) -> None:
+    delay = 1.5 if was_disconnect else 1.0
+    await asyncio.sleep(delay)
+    if pinned_voice.get(guild.id) is not pin:
+        return
+    target_id = pin.get('channel_id')
+    if not isinstance(target_id, int):
+        return
+    target_channel = guild.get_channel(target_id)
+    if not isinstance(target_channel, (discord.VoiceChannel, discord.StageChannel)):
+        return
+
+    owner_id = pin.get('owner_id') if isinstance(pin.get('owner_id'), int) else None
+    try:
+        vc = guild.voice_client
+        if vc is None:
+            vc = await target_channel.connect(cls=discord.VideoVoiceClient, self_deaf=True)
+        elif not isinstance(vc, discord.VideoVoiceClient) or not vc.is_connected():
+            try:
+                await asyncio.wait_for(vc.disconnect(force=True), timeout=4.0)
+            except Exception:
+                pass
+            vc = await target_channel.connect(cls=discord.VideoVoiceClient, self_deaf=True)
+        elif vc.channel.id != target_channel.id:
+            await vc.move_to(target_channel)
+            await asyncio.sleep(0.8)
+
+        if isinstance(target_channel, discord.StageChannel) and guild.me:
+            try:
+                await guild.me.edit(suppress=False)
+            except Exception:
+                pass
+
+        if pinned_voice.get(guild.id) is not pin or not pin.get('resume_live'):
+            return
+
+        old_sc = active_streams.pop(guild.id, None)
+        if old_sc is not None:
+            try:
+                await asyncio.wait_for(old_sc.disconnect(force=True), timeout=4.0)
+            except Exception:
+                pass
+
+        stream_client = await _ensure_stream_client(guild.id, vc)
+        audio_target = str(pin.get('audio_target') or STREAM_OPTIONS.audio_target)
+        slate_opts = _make_slate_options(audio_target)
+        sess = active_sessions.get(guild.id)
+        if pin.get('was_standby') or sess is None:
+            await stream_client.play_slate(
+                'No Live',
+                subtitle='Waiting for source',
+                spinner=False,
+                fps=DEFAULT_SLATE_FPS,
+                watermark=ENGINE_WATERMARK,
+                options=slate_opts,
+            )
+            await _send_webhook_notice(
+                owner_id,
+                title='Auto-Recovered',
+                description=f'Returned to **{target_channel.name}** and restored **No Live** standby.',
+                color=EMBED_COLOR_LIST,
+                footer=DEFAULT_FOOTER,
+            )
+            return
+
+        prev_args = sess.get('args')
+        if not isinstance(prev_args, LiveCommandArgs):
+            return
+        sub_path = sess.get('sub_path') if isinstance(sess.get('sub_path'), str) else None
+        cached_resolved = sess.get('resolved') if isinstance(sess.get('resolved'), dict) else None
+        is_playlist = bool(re.search(r'\.(?:m3u8?|mpd)(?:$|[?#])', prev_args.target, re.IGNORECASE))
+        is_live_src = (
+            bool(sess.get('is_live'))
+            or is_playlist
+            or (_resolve_tv_channel(prev_args.target) is not None)
+        )
+        resume_seconds: float | None = None
+        if not is_live_src:
+            base_off = float(sess.get('offset_s', 0.0))  # type: ignore[arg-type]
+            started = float(sess.get('started_mono', time.monotonic()))  # type: ignore[arg-type]
+            resume_seconds = max(0.0, base_off + (time.monotonic() - started))
+
+        await stream_client.play_slate(
+            'Loading...',
+            spinner=True,
+            fps=DEFAULT_SLATE_FPS,
+            watermark=ENGINE_WATERMARK,
+            options=slate_opts,
+        )
+        video_url, label, opts, _, resolved_meta = await _prepare_stream(
+            prev_args.target,
+            parsed_args=prev_args,
+            subtitle_path=sub_path,
+            start_time_seconds=resume_seconds,
+            cached_resolved=cached_resolved,
+        )
+        if pinned_voice.get(guild.id) is not pin or not stream_client.is_connected():
+            return
+        await stream_client.play(video_url, options=opts, seamless=stream_client.is_playing())
+        sess['offset_s'] = resume_seconds or 0.0
+        sess['started_mono'] = time.monotonic()
+        if _resolve_tv_channel(prev_args.target) is None and resolved_meta is not None:
+            sess['resolved'] = resolved_meta
+        await _send_webhook_notice(
+            owner_id,
+            title='Auto-Recovered',
+            description=f'Returned to **{target_channel.name}** and resumed **{label}**.',
+            color=EMBED_COLOR_OK,
+            footer=DEFAULT_FOOTER,
+            thumbnail_url=_get_tv_logo(prev_args.target),
+        )
+    except Exception as exc:
+        print(f'[GUARD] Auto-recovery failed: {type(exc).__name__}')
+    finally:
+        pin['recovering'] = False
+
+
+@bot.event
+async def on_voice_state_update(
+    member: discord.Member,
+    before: discord.VoiceState,
+    after: discord.VoiceState,
+) -> None:
+    del before
+    if not bot.user or member.id != bot.user.id:
+        return
+    pin = pinned_voice.get(member.guild.id)
+    if pin is None:
+        return
+    target_id = pin.get('channel_id')
+    if not isinstance(target_id, int):
+        return
+    if after.channel is not None and after.channel.id == target_id:
+        return
+    if pin.get('recovering'):
+        return
+    now = time.monotonic()
+    last_attempt = float(pin.get('last_attempt_mono', 0.0))  # type: ignore[arg-type]
+    if (now - last_attempt) < 2.0:
+        return
+    pin['recovering'] = True
+    pin['last_attempt_mono'] = now
+    bot.loop.create_task(_recover_voice_state(member.guild, pin, was_disconnect=after.channel is None))
 
 
 @bot.command(name='live', aliases=['dvideo', 'pvideo', 'playvideo', 'pv'])
@@ -953,6 +1245,14 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
                 watermark=ENGINE_WATERMARK,
                 options=slate_opts,
             )
+            _set_voice_pin(
+                ctx.guild.id,
+                vc.channel.id,
+                ctx.author.id,
+                resume_live=True,
+                was_standby=True,
+                audio_target=audio_target,
+            )
             await status_msg.edit(
                 title='Go Live Standby',
                 description=(
@@ -973,6 +1273,7 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
         return
 
     tv_entry = _resolve_tv_channel(resolved_target)
+    tv_logo = _get_tv_logo(resolved_target)
     action_label = 'Updating' if is_override else 'Loading'
     display_label = parsed_args.title or (tv_entry[1] if tv_entry else resolved_target)
     if is_override and prev_session is not None and stream_client.is_playing():
@@ -991,12 +1292,21 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
             try:
                 await stream_client.switch_audio_target(audio_target)
                 prev_session['args'] = parsed_args
+                _set_voice_pin(
+                    ctx.guild.id,
+                    vc.channel.id,
+                    ctx.author.id,
+                    resume_live=True,
+                    was_standby=False,
+                    audio_target=audio_target,
+                )
                 await _send_control(
                     ctx,
                     title='Audio Route Updated',
                     description=f'Switched audio route to `{audio_target}` seamlessly (no restart).',
                     color=EMBED_COLOR_OK,
                     footer=DEFAULT_FOOTER,
+                    thumbnail_url=tv_logo,
                 )
             except Exception as exc:
                 print(f'[LIVE] Failed to switch audio route: {exc}')
@@ -1013,6 +1323,7 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
         title=f'{action_label} Stream',
         description=f'Target: `{display_label}`\nAudio: `{audio_target}`',
         color=EMBED_COLOR_INFO,
+        thumbnail_url=tv_logo,
     )
     new_sub_path: str | None = None
     active_sub_path: str | None = old_sub_path
@@ -1062,13 +1373,13 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
                 _cleanup_temp_file(ended_sess.get('sub_path'))  # type: ignore[arg-type]
             try:
                 await stream_client.play_slate(
-                'No Live',
-                subtitle='Waiting for source',
-                spinner=False,
-                fps=DEFAULT_SLATE_FPS,
-                watermark=ENGINE_WATERMARK,
-                options=slate_opts,
-            )
+                    'No Live',
+                    subtitle='Waiting for source',
+                    spinner=False,
+                    fps=DEFAULT_SLATE_FPS,
+                    watermark=ENGINE_WATERMARK,
+                    options=slate_opts,
+                )
             except Exception as idle_exc:
                 print(f'[LIVE] Failed to return to No Live slate: {idle_exc}')
 
@@ -1101,6 +1412,14 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
             'started_mono': time.monotonic(),
             'sub_path': active_sub_path,
         }
+        _set_voice_pin(
+            ctx.guild.id,
+            vc.channel.id,
+            ctx.author.id,
+            resume_live=True,
+            was_standby=False,
+            audio_target=audio_target,
+        )
         has_audio = probe.has_audio or bool(opts.audio_source)
         audio_state = (
             f'{audio_target} (split)' if opts.audio_source else (audio_target if has_audio else 'no audio track')
@@ -1133,6 +1452,7 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
             ),
             color=EMBED_COLOR_OK,
             footer=DEFAULT_FOOTER,
+            thumbnail_url=tv_logo,
         )
     except Exception as exc:
         _cleanup_temp_file(new_sub_path)
@@ -1142,18 +1462,25 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
                 title='Update Failed',
                 description='Failed to apply update; kept current stream running.',
                 color=EMBED_COLOR_ERR,
+                thumbnail_url=tv_logo,
             )
             return
         if stream_client.is_connected():
+            stale_sess = active_sessions.pop(ctx.guild.id, None)
+            if stale_sess:
+                _cleanup_temp_file(stale_sess.get('sub_path'))  # type: ignore[arg-type]
+            pin = pinned_voice.get(ctx.guild.id)
+            if pin is not None and pin.get('resume_live'):
+                pin['was_standby'] = True
             try:
                 await stream_client.play_slate(
-                'No Live',
-                subtitle='Waiting for source',
-                spinner=False,
-                fps=DEFAULT_SLATE_FPS,
-                watermark=ENGINE_WATERMARK,
-                options=slate_opts,
-            )
+                    'No Live',
+                    subtitle='Waiting for source',
+                    spinner=False,
+                    fps=DEFAULT_SLATE_FPS,
+                    watermark=ENGINE_WATERMARK,
+                    options=slate_opts,
+                )
             except Exception:
                 pass
         await status_msg.edit(
@@ -1188,12 +1515,14 @@ async def cmd_cam(ctx: commands.Context, *, target: str = '') -> None:
         return
 
     tv_entry = _resolve_tv_channel(resolved_target)
+    tv_logo = _get_tv_logo(resolved_target)
     display_label = parsed_args.title or (tv_entry[1] if tv_entry else resolved_target)
     status_msg = await _send_control(
         ctx,
         title='Preparing Camera',
         description=f'Target: `{display_label}`',
         color=EMBED_COLOR_INFO,
+        thumbnail_url=tv_logo,
     )
     temp_sub_path: str | None = None
     try:
@@ -1204,6 +1533,8 @@ async def cmd_cam(ctx: commands.Context, *, target: str = '') -> None:
             subtitle_path=temp_sub_path,
         )
         probe = await vc.play_video(video_url, options=opts, after=lambda _err: _cleanup_temp_file(temp_sub_path))
+        if ctx.guild:
+            _set_voice_pin(ctx.guild.id, vc.channel.id, ctx.author.id, resume_live=False, was_standby=False)
         has_audio = probe.has_audio or bool(opts.audio_source)
         audio_state = 'enabled (split)' if opts.audio_source else ('enabled' if has_audio else 'no audio track')
         fps_label = f'{probe.fps:.2f}'.rstrip('0').rstrip('.') if probe.fps else str(opts.fps)
@@ -1217,6 +1548,7 @@ async def cmd_cam(ctx: commands.Context, *, target: str = '') -> None:
             ),
             color=EMBED_COLOR_OK,
             footer=DEFAULT_FOOTER,
+            thumbnail_url=tv_logo,
         )
     except Exception as exc:
         _cleanup_temp_file(temp_sub_path)
@@ -1258,6 +1590,10 @@ async def cmd_status(ctx: commands.Context) -> None:
 async def cmd_stop(ctx: commands.Context) -> None:
     if not _is_authorized(ctx) or not ctx.guild:
         return
+    pin = pinned_voice.get(ctx.guild.id)
+    if pin is not None:
+        pin['resume_live'] = False
+        pin['was_standby'] = False
     old_sess = active_sessions.pop(ctx.guild.id, None)
     if old_sess:
         _cleanup_temp_file(old_sess.get('sub_path'))  # type: ignore[arg-type]
@@ -1282,6 +1618,7 @@ async def cmd_stop(ctx: commands.Context) -> None:
 async def cmd_leave(ctx: commands.Context) -> None:
     if not _is_authorized(ctx) or not ctx.guild:
         return
+    pinned_voice.pop(ctx.guild.id, None)
     old_sess = active_sessions.pop(ctx.guild.id, None)
     if old_sess:
         _cleanup_temp_file(old_sess.get('sub_path'))  # type: ignore[arg-type]
