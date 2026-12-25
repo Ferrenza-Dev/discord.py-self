@@ -45,7 +45,10 @@ EMBED_COLOR_OK = 0x57F287
 EMBED_COLOR_WARN = 0x99AAB5
 EMBED_COLOR_ERR = 0xED4245
 DEFAULT_FOOTER = 'Please be mindful to others when changing channels'
-# Open (non-DRM, non-Referer-gated) channels matched from the requested list via dhanytv.m3u.
+ENGINE_WATERMARK = 'Ren Engine 1.1'
+DEFAULT_SLATE_FPS = 60
+DEFAULT_FADE_IN_SECONDS = 0.6
+# Open (non-DRM, non-Referer-gated) channels matched from the requested list and user-provided live streams.
 TV_CHANNELS: dict[str, tuple[str, str]] = {
     'sctv': (
         'SCTV',
@@ -57,11 +60,15 @@ TV_CHANNELS: dict[str, tuple[str, str]] = {
         'antv',
         'https://janya-digimix.akamaized.net/vglive-sk-234616/indonesia/ngrp:angelindonesia_all/playlist.m3u8',
     ),
+    'cnn': ('CNN Indonesia', 'https://www.youtube.com/watch?v=jWfQVN-XKSg'),
+    'tvone': ('TVONE', 'https://www.youtube.com/watch?v=dzolfwJqS-E'),
+    'metro': ('Metro TV', 'https://www.youtube.com/watch?v=tiIOHgDI3Ow'),
+    'kompas': ('Kompas TV', 'https://www.youtube.com/watch?v=DOOrIxw5xOw'),
+    'inews': ('iNews', 'https://www.youtube.com/watch?v=EvW79xg88xc'),
+    'ntv': ('Nusantara TV', 'https://www.youtube.com/watch?v=nTVWUuQsXzE'),
     'cnas': ('Cartoon Network', 'https://cdn4.skygo.mn/live/disk1/Cartoon_Network/HLSv3-FTA/Cartoon_Network.m3u8'),
-    'inews': ('iNews', 'https://cdn.pishow.tv/ott/live/411/master.m3u8'),
     'hbofamily': ('HBO Family', 'http://45.171.64.30:6060/play/a00k'),
     'nickelodeon': ('Nickelodeon', 'https://ma.anixa.tv/clips/stream/nickelodeon/playlist.php'),
-    'metro': ('Metro TV', 'https://edge.medcom.id/live-edge/smil:metro.smil/playlist.m3u8'),
 }
 DEFAULT_AUDIO_TARGET = os.environ.get('AUDIO_TARGET', 'stream').strip().lower() or 'stream'
 DEFAULT_RTCP_SR = os.environ.get('RTCP_SR', '1').strip().lower() not in ('0', 'false', 'no')
@@ -631,35 +638,40 @@ async def _prepare_stream(
     explicit_resize = parsed_args.preset is not None or parsed_args.height is not None or parsed_args.fps is not None
     match_source = (parsed_args.aspect_ratio is None) and (not explicit_resize or STREAM_OPTIONS.match_source)
 
+    tv_label_override: str | None = None
     tv_match = _resolve_tv_channel(target)
     if tv_match is not None:
         tv_url, tv_label = tv_match
-        opts = discord.StreamOptions(
-            width=width,
-            height=height,
-            fps=fps,
-            bitrate_kbps=bitrate,
-            max_bitrate_kbps=max_bitrate,
-            codec=STREAM_OPTIONS.codec,
-            hardware_acceleration=STREAM_OPTIONS.hardware_acceleration,
-            include_audio=STREAM_OPTIONS.include_audio,
-            keyframe_interval_seconds=STREAM_OPTIONS.keyframe_interval_seconds,
-            rtcp_sender_reports=STREAM_OPTIONS.rtcp_sender_reports,
-            stream_preview=STREAM_OPTIONS.stream_preview,
-            user_agent=STREAM_OPTIONS.user_agent,
-            match_source=match_source,
-            live_start_index=STREAM_OPTIONS.live_start_index,
-            single_process_av=STREAM_OPTIONS.single_process_av,
-            audio_target=audio_target,
-            audio_visualizer=STREAM_OPTIONS.audio_visualizer,
-            aspect_ratio=parsed_args.aspect_ratio,
-            subtitle_path=subtitle_path,
-            start_time_seconds=None,
-            encoder_preset=STREAM_OPTIONS.encoder_preset,
-            video_profile=STREAM_OPTIONS.video_profile,
-            auto_bitrate=parsed_args.preset is None,
-        )
-        return tv_url, parsed_args.title or tv_label, opts, False, {'is_live': True}
+        if not _should_use_ytdlp(tv_url):
+            opts = discord.StreamOptions(
+                width=width,
+                height=height,
+                fps=fps,
+                bitrate_kbps=bitrate,
+                max_bitrate_kbps=max_bitrate,
+                codec=STREAM_OPTIONS.codec,
+                hardware_acceleration=STREAM_OPTIONS.hardware_acceleration,
+                include_audio=STREAM_OPTIONS.include_audio,
+                keyframe_interval_seconds=STREAM_OPTIONS.keyframe_interval_seconds,
+                rtcp_sender_reports=STREAM_OPTIONS.rtcp_sender_reports,
+                stream_preview=STREAM_OPTIONS.stream_preview,
+                user_agent=STREAM_OPTIONS.user_agent,
+                match_source=match_source,
+                live_start_index=STREAM_OPTIONS.live_start_index,
+                single_process_av=STREAM_OPTIONS.single_process_av,
+                audio_target=audio_target,
+                audio_visualizer=STREAM_OPTIONS.audio_visualizer,
+                aspect_ratio=parsed_args.aspect_ratio,
+                subtitle_path=subtitle_path,
+                start_time_seconds=None,
+                fade_in_seconds=DEFAULT_FADE_IN_SECONDS,
+                encoder_preset=STREAM_OPTIONS.encoder_preset,
+                video_profile=STREAM_OPTIONS.video_profile,
+                auto_bitrate=parsed_args.preset is None,
+            )
+            return tv_url, parsed_args.title or tv_label, opts, False, {'is_live': True}
+        target = tv_url
+        tv_label_override = tv_label
 
     if not _should_use_ytdlp(target):
         opts = discord.StreamOptions(
@@ -683,6 +695,7 @@ async def _prepare_stream(
             aspect_ratio=parsed_args.aspect_ratio,
             subtitle_path=subtitle_path,
             start_time_seconds=start_time_seconds,
+            fade_in_seconds=0.0 if start_time_seconds else DEFAULT_FADE_IN_SECONDS,
             encoder_preset=STREAM_OPTIONS.encoder_preset,
             video_profile=STREAM_OPTIONS.video_profile,
             auto_bitrate=parsed_args.preset is None,
@@ -719,11 +732,13 @@ async def _prepare_stream(
         subtitle_path=subtitle_path,
         start_time_seconds=None if resolved.get('is_live') else start_time_seconds,
         allow_playlist_seek=not bool(resolved.get('is_live')),
+        fade_in_seconds=0.0 if (start_time_seconds and not resolved.get('is_live')) else DEFAULT_FADE_IN_SECONDS,
         encoder_preset=STREAM_OPTIONS.encoder_preset,
         video_profile=STREAM_OPTIONS.video_profile,
         auto_bitrate=parsed_args.preset is None,
     )
-    return str(resolved['video_url']), parsed_args.title or str(resolved['title']), opts, True, resolved
+    resolved_title = parsed_args.title or tv_label_override or str(resolved['title'])
+    return str(resolved['video_url']), resolved_title, opts, True, resolved
 
 
 async def _ensure_voice(ctx: commands.Context) -> discord.VideoVoiceClient | None:
@@ -787,7 +802,7 @@ def _make_slate_options(audio_target: str) -> discord.StreamOptions:
     return discord.StreamOptions(
         width=1280,
         height=720,
-        fps=25,
+        fps=DEFAULT_SLATE_FPS,
         bitrate_kbps=STREAM_OPTIONS.bitrate_kbps,
         max_bitrate_kbps=STREAM_OPTIONS.max_bitrate_kbps,
         codec=STREAM_OPTIONS.codec,
@@ -930,7 +945,14 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
             color=EMBED_COLOR_INFO,
         )
         try:
-            await stream_client.play_slate('No Live', subtitle='Waiting for source', spinner=False, options=slate_opts)
+            await stream_client.play_slate(
+                'No Live',
+                subtitle='Waiting for source',
+                spinner=False,
+                fps=DEFAULT_SLATE_FPS,
+                watermark=ENGINE_WATERMARK,
+                options=slate_opts,
+            )
             await status_msg.edit(
                 title='Go Live Standby',
                 description=(
@@ -996,9 +1018,15 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
     active_sub_path: str | None = old_sub_path
     use_seamless = is_override and stream_client.is_playing()
     try:
-        # Show the animated spinner only when starting a new source, not during seamless overrides.
+        # Show the animated 60fps spinner while resolving and preparing the next source in the background.
         if not use_seamless:
-            await stream_client.play_slate('Loading...', spinner=True, options=slate_opts)
+            await stream_client.play_slate(
+                'Loading...',
+                spinner=True,
+                fps=DEFAULT_SLATE_FPS,
+                watermark=ENGINE_WATERMARK,
+                options=slate_opts,
+            )
             if active_streams.get(ctx.guild.id) is not stream_client or not stream_client.is_connected():
                 return
         prev_sub = (
@@ -1033,7 +1061,14 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
             if ended_sess:
                 _cleanup_temp_file(ended_sess.get('sub_path'))  # type: ignore[arg-type]
             try:
-                await stream_client.play_slate('No Live', subtitle='Waiting for source', spinner=False, options=slate_opts)
+                await stream_client.play_slate(
+                'No Live',
+                subtitle='Waiting for source',
+                spinner=False,
+                fps=DEFAULT_SLATE_FPS,
+                watermark=ENGINE_WATERMARK,
+                options=slate_opts,
+            )
             except Exception as idle_exc:
                 print(f'[LIVE] Failed to return to No Live slate: {idle_exc}')
 
@@ -1046,7 +1081,13 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
             if expected is not None and not bot.is_closed():
                 asyncio.run_coroutine_threadsafe(_return_to_idle(expected), bot.loop)
 
-        probe = await stream_client.play(video_url, options=opts, after=_after, seamless=use_seamless)
+        # Keep the Loading spinner (or current video) animating until the new source's first frame is ready.
+        probe = await stream_client.play(
+            video_url,
+            options=opts,
+            after=_after,
+            seamless=stream_client.is_playing(),
+        )
         live_streamer_ref['streamer'] = stream_client._streamer
         if not is_override and prev_session and prev_session.get('sub_path') != active_sub_path:
             _cleanup_temp_file(prev_session.get('sub_path'))  # type: ignore[arg-type]
@@ -1105,7 +1146,14 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
             return
         if stream_client.is_connected():
             try:
-                await stream_client.play_slate('No Live', subtitle='Waiting for source', spinner=False, options=slate_opts)
+                await stream_client.play_slate(
+                'No Live',
+                subtitle='Waiting for source',
+                spinner=False,
+                fps=DEFAULT_SLATE_FPS,
+                watermark=ENGINE_WATERMARK,
+                options=slate_opts,
+            )
             except Exception:
                 pass
         await status_msg.edit(

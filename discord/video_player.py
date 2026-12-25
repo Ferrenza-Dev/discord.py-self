@@ -461,6 +461,7 @@ class StreamOptions:
     subtitle_path: Optional[str] = None
     start_time_seconds: Optional[float] = None
     allow_playlist_seek: bool = False
+    fade_in_seconds: float = 0.0
     encoder_preset: str = 'superfast'
     video_profile: str = 'main'
     auto_bitrate: bool = False
@@ -475,6 +476,8 @@ class StreamOptions:
             _parse_aspect_ratio(self.aspect_ratio)
         if self.start_time_seconds is not None and self.start_time_seconds < 0:
             raise ValueError('start_time_seconds must be non-negative')
+        if self.fade_in_seconds < 0 or self.fade_in_seconds > 5.0:
+            raise ValueError('fade_in_seconds must be between 0 and 5.0')
         if self.preview_interval_seconds <= 0:
             raise ValueError('preview_interval_seconds must be positive')
         if self.visualizer_width < 160 or self.visualizer_height < 120:
@@ -1775,6 +1778,8 @@ class FFmpegMediaStreamer:
             ]
         if opts.subtitle_path:
             vf_parts.append(f"subtitles='{_escape_filter_path(opts.subtitle_path)}'")
+        if opts.fade_in_seconds > 0:
+            vf_parts.append(f'fade=t=in:st=0:d={opts.fade_in_seconds:.2f}')
         vf_parts.append('format=yuv420p')
         vf = ','.join(vf_parts)
 
@@ -1871,7 +1876,10 @@ class FFmpegMediaStreamer:
             '-vn',
         ]
         if '-af' not in extra and '-filter:a' not in extra:
-            args.extend(['-af', 'aresample=async=1:first_pts=0'])
+            af_chain = 'aresample=async=1:first_pts=0'
+            if opts.fade_in_seconds > 0:
+                af_chain += f',afade=t=in:st=0:d={opts.fade_in_seconds:.2f}'
+            args.extend(['-af', af_chain])
         args.extend(
             [
                 '-f',
@@ -2511,6 +2519,7 @@ def _build_slate_ffmpeg_cmd(
     spinner: bool,
     duration_seconds: float,
     with_text: bool,
+    watermark: Optional[str] = None,
 ) -> List[str]:
     gop = max(1, min(int(round(fps)), int(round(fps * duration_seconds))))
     cmd = [ffmpeg_executable, '-y', '-hide_banner', '-loglevel', 'error']
@@ -2543,6 +2552,15 @@ def _build_slate_ffmpeg_cmd(
             font_sz = max(20, int(round(height * 0.056)))
             text_y = height // 2 + int(round(height * 0.058))
             fc += f",drawtext=text='{safe_text}':fontsize={font_sz}:fontcolor=0xF2F3F5:x=(w-text_w)/2:y={text_y}"
+        if with_text and watermark:
+            safe_wm = _escape_drawtext(watermark)
+            wm_sz = max(12, int(round(height * 0.024)))
+            wm_pad_x = max(16, int(round(width * 0.022)))
+            wm_pad_y = max(12, int(round(height * 0.030)))
+            fc += (
+                f",drawtext=text='{safe_wm}':fontsize={wm_sz}:fontcolor=0xF2F3F5@0.38:"
+                f"x=w-text_w-{wm_pad_x}:y=h-text_h-{wm_pad_y}"
+            )
         fc += ',format=yuv420p[out]'
         cmd.extend(['-filter_complex', fc, '-map', '[out]'])
     else:
@@ -2624,6 +2642,15 @@ def _build_slate_ffmpeg_cmd(
                 f",drawtext=text='{safe_sub}':fontsize={sub_sz}:fontcolor=0xA5B4FC:"
                 f"alpha='{sub_alpha}':x=(w-text_w)/2:y={sub_y}"
             )
+        if with_text and watermark:
+            safe_wm = _escape_drawtext(watermark)
+            wm_sz = max(12, int(round(height * 0.024)))
+            wm_pad_x = max(16, int(round(width * 0.022)))
+            wm_pad_y = max(12, int(round(height * 0.030)))
+            fc += (
+                f",drawtext=text='{safe_wm}':fontsize={wm_sz}:fontcolor=0xF2F3F5@0.38:"
+                f"x=w-text_w-{wm_pad_x}:y=h-text_h-{wm_pad_y}"
+            )
         fc += ',format=yuv420p[out]'
         cmd.extend(['-filter_complex', fc, '-map', '[out]'])
 
@@ -2688,6 +2715,7 @@ def generate_slate_frames(
     codec: str = 'H264',
     spinner: bool = False,
     duration_seconds: Optional[float] = None,
+    watermark: Optional[str] = None,
     ffmpeg_executable: str = 'ffmpeg',
 ) -> List[bytes]:
     """Generate and cache a looping encoded idle or loading slate via FFmpeg ``lavfi``."""
@@ -2697,7 +2725,18 @@ def generate_slate_frames(
     safe_fps = max(1, min(60, int(fps)))
     default_dur = 1.0 if spinner else 2.0
     dur = max(0.5, min(4.0, float(default_dur if duration_seconds is None else duration_seconds)))
-    cache_key = (ffmpeg_executable, norm_codec, w, h, safe_fps, text, subtitle, bool(spinner), round(dur, 2))
+    cache_key = (
+        ffmpeg_executable,
+        norm_codec,
+        w,
+        h,
+        safe_fps,
+        text,
+        subtitle,
+        bool(spinner),
+        round(dur, 2),
+        watermark,
+    )
     with _SLATE_CACHE_LOCK:
         cached = _SLATE_CACHE.get(cache_key)
         if cached is not None:
@@ -2717,6 +2756,7 @@ def generate_slate_frames(
             spinner=spinner,
             duration_seconds=dur,
             with_text=with_text,
+            watermark=watermark,
         )
         proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15, check=False)
         if proc.returncode == 0 and proc.stdout:

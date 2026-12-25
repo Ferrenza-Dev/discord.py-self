@@ -498,6 +498,7 @@ class StreamClient(StreamProtocol):
         width: int = 1280,
         height: int = 720,
         fps: int = 25,
+        watermark: Optional[str] = None,
         options: Optional[StreamOptions] = None,
         upload_preview: Optional[bool] = None,
     ) -> MediaProbeInfo:
@@ -534,6 +535,7 @@ class StreamClient(StreamProtocol):
                 fps=fps,
                 codec=opts.codec,
                 spinner=spinner,
+                watermark=watermark,
                 ffmpeg_executable=opts.ffmpeg_executable,
             ),
         )

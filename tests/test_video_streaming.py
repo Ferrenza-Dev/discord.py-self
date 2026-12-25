@@ -1012,6 +1012,48 @@ class VideoStreamingTests(unittest.TestCase):
         cmd = streamer._build_video_cmd(is_network=True)
         self.assertEqual(cmd[cmd.index('-c:v') + 1], 'libx264')
 
+    def test_fade_in_and_slate_watermark_options(self) -> None:
+        from discord.video_player import _build_slate_ffmpeg_cmd
+
+        sender = RtpMediaSender(object(), codec='H264', fps=30)
+        opts = StreamOptions(fade_in_seconds=0.6)
+        streamer = FFmpegMediaStreamer('https://example.com/live.m3u8', sender, opts)
+        v_cmd = streamer._build_video_output_args()
+        a_cmd = streamer._build_audio_output_args('pipe:1')
+        self.assertIn('fade=t=in:st=0:d=0.60', v_cmd[v_cmd.index('-vf') + 1])
+        self.assertIn('afade=t=in:st=0:d=0.60', a_cmd[a_cmd.index('-af') + 1])
+
+        idle_cmd = _build_slate_ffmpeg_cmd(
+            ffmpeg_executable='ffmpeg',
+            text='No Live',
+            subtitle='Waiting for source',
+            width=1280,
+            height=720,
+            fps=60,
+            codec='H264',
+            spinner=False,
+            duration_seconds=2.0,
+            with_text=True,
+            watermark='Ren Engine 1.1',
+        )
+        spin_cmd = _build_slate_ffmpeg_cmd(
+            ffmpeg_executable='ffmpeg',
+            text='Loading...',
+            subtitle=None,
+            width=1280,
+            height=720,
+            fps=60,
+            codec='H264',
+            spinner=True,
+            duration_seconds=1.0,
+            with_text=True,
+            watermark='Ren Engine 1.1',
+        )
+        self.assertIn('Ren Engine 1.1', idle_cmd[idle_cmd.index('-filter_complex') + 1])
+        self.assertIn('Ren Engine 1.1', spin_cmd[spin_cmd.index('-filter_complex') + 1])
+        self.assertIn('r=60', ' '.join(idle_cmd))
+        self.assertIn('r=60', ' '.join(spin_cmd))
+
     def test_superfast_main_and_auto_bitrate_scaling(self) -> None:
         defaults = StreamOptions()
         self.assertEqual(defaults.encoder_preset, 'superfast')
