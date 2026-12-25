@@ -1099,12 +1099,12 @@ class FFmpegMediaStreamer:
         self._audio_only_fallback = False
 
         if not info.has_video and info.has_audio:
-            # H.264 yuv420p requires even dimensions; 2x2 @ 1 fps is the minimal valid black stream.
+            # 256x144 @ 2 fps (16x9 macroblocks, no cropping) keeps decoders happy at ~3 kbps.
             self._audio_only_fallback = True
             self._preserve_native_fps = True
-            self.effective_width = 2
-            self.effective_height = 2
-            self.effective_fps = 1.0
+            self.effective_width = 256
+            self.effective_height = 144
+            self.effective_fps = 2.0
             return
 
         if not opts.match_source:
@@ -1186,9 +1186,9 @@ class FFmpegMediaStreamer:
                         '-b:v',
                         '20k',
                         '-g',
-                        '1',
+                        '2',
                         '-keyint_min',
-                        '1',
+                        '2',
                         '-f',
                         'ivf',
                         'pipe:1',
@@ -1210,9 +1210,9 @@ class FFmpegMediaStreamer:
                         '-x264-params',
                         'aud=1:repeat-headers=1:scenecut=0',
                         '-g',
-                        '1',
+                        '2',
                         '-keyint_min',
-                        '1',
+                        '2',
                         '-f',
                         'h264',
                         'pipe:1',
@@ -1348,7 +1348,7 @@ class FFmpegMediaStreamer:
     def _build_video_cmd(self, is_network: bool, *, audio_tcp_port: Optional[int] = None) -> List[str]:
         cmd = self._build_common_input_args(is_network)
         if self._audio_only_fallback:
-            cmd.extend(['-f', 'lavfi', '-i', 'color=c=black:s=2x2:r=1'])
+            cmd.extend(['-f', 'lavfi', '-i', 'color=c=#111318:s=256x144:r=2'])
         cmd.extend(self._build_video_output_args())
         if audio_tcp_port is not None:
             cmd.extend(self._build_audio_output_args(f'tcp://127.0.0.1:{audio_tcp_port}'))

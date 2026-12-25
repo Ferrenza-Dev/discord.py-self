@@ -384,12 +384,12 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
         source_label = (
             f'{probe.video_codec or "?"} {probe.width or "?"}x{probe.height or "?"}'
             if probe.has_video
-            else 'audio-only (2x2 black)'
+            else 'audio-only (256x144 dark)'
         )
         fps_label = (
             (f'{probe.fps:.2f}'.rstrip('0').rstrip('.') if probe.fps else str(opts.fps))
             if probe.has_video
-            else '1'
+            else '2'
         )
         await status_msg.edit(
             content=(
