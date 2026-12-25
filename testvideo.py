@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from urllib.parse import parse_qs, urlparse, urlsplit
@@ -39,6 +40,7 @@ DEFAULT_STREAM_URL = os.environ.get('STREAM_URL', '').strip()
 WEBHOOK_URL = os.environ.get('WEBHOOK_URL', '').strip()
 WEBHOOK_USERNAME = os.environ.get('WEBHOOK_USERNAME', 'Moy Remote').strip() or 'Moy Remote'
 WEBHOOK_AVATAR_URL = os.environ.get('WEBHOOK_AVATAR_URL', '').strip()
+COMPONENTS_V2_FLAG = 1 << 15
 EMBED_COLOR_LIST = 0xFEE75C
 EMBED_COLOR_INFO = 0x5865F2
 EMBED_COLOR_OK = 0x57F287
@@ -212,6 +214,7 @@ bot = commands.Bot(
     command_prefix='!',
     self_bot=ALLOWED_OWNER_ID is None,
     user_bot=ALLOWED_OWNER_ID is not None,
+    help_command=None,
 )
 active_streams: dict[int, discord.StreamClient] = {}
 active_sessions: dict[int, dict[str, object]] = {}
@@ -235,24 +238,52 @@ def _webhook_base_url() -> str:
     return f'{parts.scheme}://{parts.netloc}{parts.path.rstrip("/")}'
 
 
-def _build_embed(
+def _build_components_v2(
     *,
+    mention_id: int | None = None,
     title: str | None = None,
     description: str | None = None,
     color: int = EMBED_COLOR_INFO,
     footer: str | None = None,
     thumbnail_url: str | None = None,
-) -> dict[str, object]:
-    embed: dict[str, object] = {'color': color}
+) -> list[dict[str, object]]:
+    body_parts: list[str] = []
     if title:
-        embed['title'] = title[:256]
+        body_parts.append(f'### {title[:200]}')
     if description:
-        embed['description'] = description[:4096]
+        body_parts.append(description[:3600])
+    body_text = '\n'.join(body_parts).strip() or ' '
+
+    container_items: list[dict[str, object]] = []
     if thumbnail_url:
-        embed['thumbnail'] = {'url': thumbnail_url}
+        container_items.append(
+            {
+                'type': 9,
+                'accessory': {
+                    'type': 11,
+                    'media': {'url': thumbnail_url},
+                },
+                'components': [{'type': 10, 'content': body_text}],
+            }
+        )
+    else:
+        container_items.append({'type': 10, 'content': body_text})
+
     if footer:
-        embed['footer'] = {'text': footer[:2048]}
-    return embed
+        container_items.append({'type': 14, 'divider': True, 'spacing': 1})
+        container_items.append({'type': 10, 'content': f'-# {footer[:300]}'})
+
+    components: list[dict[str, object]] = []
+    if mention_id is not None:
+        components.append({'type': 10, 'content': f'<@{mention_id}>'})
+    components.append(
+        {
+            'type': 17,
+            'accent_color': color,
+            'components': container_items,
+        }
+    )
+    return components
 
 
 def _webhook_request_sync(method: str, url: str, payload: dict[str, object]) -> dict[str, object] | None:
@@ -270,6 +301,10 @@ def _webhook_request_sync(method: str, url: str, payload: dict[str, object]) -> 
         with urllib.request.urlopen(req, timeout=10) as resp:
             raw = resp.read().decode('utf-8', 'replace')
             return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as exc:
+        err_body = exc.read().decode('utf-8', 'replace')[:200]
+        print(f'[WEBHOOK] {method} request failed: HTTP {exc.code} {err_body}')
+        return None
     except Exception as exc:
         print(f'[WEBHOOK] {method} request failed: {type(exc).__name__}')
         return None
@@ -300,19 +335,19 @@ class _ControlMessage:
         base = _webhook_base_url()
         if base and self._webhook_msg_id:
             payload: dict[str, object] = {
-                'content': mention,
+                'flags': COMPONENTS_V2_FLAG,
                 'allowed_mentions': {'users': [str(self._mention_id)]},
-                'embeds': [
-                    _build_embed(
-                        title=title,
-                        description=description,
-                        color=color,
-                        footer=footer,
-                        thumbnail_url=thumbnail_url,
-                    )
-                ],
+                'components': _build_components_v2(
+                    mention_id=self._mention_id,
+                    title=title,
+                    description=description,
+                    color=color,
+                    footer=footer,
+                    thumbnail_url=thumbnail_url,
+                ),
             }
-            res = await asyncio.to_thread(_webhook_request_sync, 'PATCH', f'{base}/messages/{self._webhook_msg_id}', payload)
+            url = f'{base}/messages/{self._webhook_msg_id}?with_components=true'
+            res = await asyncio.to_thread(_webhook_request_sync, 'PATCH', url, payload)
             if res is not None:
                 return
         if self._fallback_msg is not None:
@@ -324,38 +359,6 @@ class _ControlMessage:
             if footer:
                 text_parts.append(f'-# {footer}')
             await self._fallback_msg.edit(content='\n'.join(text_parts)[:2000])
-
-
-async def _send_webhook_notice(
-    mention_id: int | None,
-    *,
-    title: str,
-    description: str,
-    color: int = EMBED_COLOR_INFO,
-    footer: str | None = None,
-    thumbnail_url: str | None = None,
-) -> None:
-    base = _webhook_base_url()
-    if not base:
-        return
-    payload: dict[str, object] = {
-        'username': WEBHOOK_USERNAME,
-        'embeds': [
-            _build_embed(
-                title=title,
-                description=description,
-                color=color,
-                footer=footer,
-                thumbnail_url=thumbnail_url,
-            )
-        ],
-    }
-    if mention_id is not None:
-        payload['content'] = f'<@{mention_id}>'
-        payload['allowed_mentions'] = {'users': [str(mention_id)]}
-    if WEBHOOK_AVATAR_URL:
-        payload['avatar_url'] = WEBHOOK_AVATAR_URL
-    await asyncio.to_thread(_webhook_request_sync, 'POST', f'{base}?wait=true', payload)
 
 
 async def _send_control(
@@ -372,22 +375,22 @@ async def _send_control(
     base = _webhook_base_url()
     if base:
         payload: dict[str, object] = {
-            'content': mention,
+            'flags': COMPONENTS_V2_FLAG,
             'username': WEBHOOK_USERNAME,
             'allowed_mentions': {'users': [str(mention_id)]},
-            'embeds': [
-                _build_embed(
-                    title=title,
-                    description=description,
-                    color=color,
-                    footer=footer,
-                    thumbnail_url=thumbnail_url,
-                )
-            ],
+            'components': _build_components_v2(
+                mention_id=mention_id,
+                title=title,
+                description=description,
+                color=color,
+                footer=footer,
+                thumbnail_url=thumbnail_url,
+            ),
         }
         if WEBHOOK_AVATAR_URL:
             payload['avatar_url'] = WEBHOOK_AVATAR_URL
-        res = await asyncio.to_thread(_webhook_request_sync, 'POST', f'{base}?wait=true', payload)
+        url = f'{base}?wait=true&with_components=true'
+        res = await asyncio.to_thread(_webhook_request_sync, 'POST', url, payload)
         if isinstance(res, dict) and res.get('id'):
             return _ControlMessage(mention_id=mention_id, webhook_msg_id=str(res['id']))
 
@@ -400,6 +403,16 @@ async def _send_control(
         text_parts.append(f'-# {footer}')
     msg = await ctx.send('\n'.join(text_parts)[:2000])
     return _ControlMessage(mention_id=mention_id, fallback_msg=msg)
+
+
+def _default_audio_target(target: str) -> str:
+    return 'mic' if _resolve_tv_channel(target) is not None else STREAM_OPTIONS.audio_target
+
+
+def _format_audio_label(audio_target: str, has_audio: bool = True) -> str:
+    if not has_audio:
+        return 'No Audio'
+    return 'Mic' if audio_target == 'mic' else 'Stream'
 
 
 def _get_tv_logo(target: str) -> str | None:
@@ -773,7 +786,7 @@ async def _prepare_stream(
     if parsed_args.fps is not None:
         fps = parsed_args.fps
 
-    audio_target = parsed_args.audio_target or STREAM_OPTIONS.audio_target
+    audio_target = parsed_args.audio_target or _default_audio_target(target)
     explicit_resize = parsed_args.preset is not None or parsed_args.height is not None or parsed_args.fps is not None
     match_source = (parsed_args.aspect_ratio is None) and (not explicit_resize or STREAM_OPTIONS.match_source)
 
@@ -919,7 +932,7 @@ async def on_ready() -> None:
         print(f'Default stream URL: {DEFAULT_STREAM_URL}')
     print(f'Webhook remote: {"enabled" if _webhook_base_url() else "disabled (set WEBHOOK_URL)"}')
     print(f'TV channels loaded: {len(TV_CHANNELS)}')
-    print('Commands: !list | !join | !live | !cam | !status | !stop | !leave')
+    print('Commands: !list | !help | !join | !live | !cam | !status | !stop | !leave')
 
 
 async def _ensure_stream_client(guild_id: int, vc: discord.VideoVoiceClient) -> discord.StreamClient:
@@ -957,40 +970,48 @@ def _make_slate_options(audio_target: str) -> discord.StreamOptions:
 async def cmd_list(ctx: commands.Context) -> None:
     if not _is_authorized(ctx):
         return
-    bot_name = bot.user.display_name if bot.user else 'Bot'
-    tv_lines = [f'`{code}` : {label}' for code, (label, _url) in TV_CHANNELS.items()]
-    ctrl_lines = [
-        '`!join` : Join voice channel',
-        '`!leave` : Stop stream & leave voice channel',
-        '`!live` : Standby No Live screen',
-        '`!live <kode | url | query>` : Stream TV / YouTube / Drive / HLS / radio',
-        '`!live <opsi>` : Override setting di tengah jalan',
-        '`!cam <kode | url | query>` : Stream via camera',
-        '`!status` : Show stream statistics',
-        '`!stop` : Stop active stream (stay in VC)',
-    ]
-    opt_lines = [
-        '`--stream` / `--mic` : Audio route (hot-swap)',
-        '`--r=<res>` : Resolution (`480`, `720`, `1080`, `1280x720`)',
-        '`--f=<fps>` : Frame rate (`1` to `60`)',
-        '`--ar=<w:h>` : Aspect ratio (`16:9`, `4:3`, `2.40:1`)',
-        '`--st=<url|this>` : Subtitle (`.srt`/`.vtt`/`.ass`/`.ssa`)',
-        '`--p=<SD|HD>` : Fixed preset (`SD` 480p30 / `HD` 720p30)',
-        '`--t="<title>"` : Custom title',
-    ]
-    description = (
-        '**TV Channels:**\n'
-        + '\n'.join(tv_lines)
-        + '\n\n**Controls:**\n'
-        + '\n'.join(ctrl_lines)
-        + '\n\n**Settings:**\n'
-        + '\n'.join(opt_lines)
-    )
+    tv_lines = [f'`{code}`  {label}' for code, (label, _url) in TV_CHANNELS.items()]
+    description = '\n'.join(tv_lines) + '\n\nType `!<channel>` or `!live <channel>` to watch.'
     await _send_control(
         ctx,
-        title=f'List of commands: @{bot_name}',
+        title='TV Channels',
         description=description,
         color=EMBED_COLOR_LIST,
+        footer=DEFAULT_FOOTER,
+    )
+
+
+@bot.command(name='help', aliases=['commands'])
+async def cmd_help(ctx: commands.Context) -> None:
+    if not _is_authorized(ctx):
+        return
+    bot_name = bot.user.display_name if bot.user else 'Bot'
+    ctrl_lines = [
+        '`!list` : Show TV channels',
+        '`!join` : Join your voice channel',
+        '`!live` : Show standby screen',
+        '`!live <channel | link | search>` : Watch TV, YouTube, Drive, or radio',
+        '`!live <option>` : Change settings while playing',
+        '`!cam <channel | link | search>` : Share via camera',
+        '`!status` : Check what is playing',
+        '`!stop` : Stop playback (stay in voice)',
+        '`!leave` : Stop and leave voice',
+    ]
+    opt_lines = [
+        '`--mic` / `--stream` : Audio source (TV defaults to Mic)',
+        '`--r=<size>` : Quality (`480`, `720`, `1080`, `1280x720`)',
+        '`--f=<fps>` : Smoothness (`1` to `60`)',
+        '`--ar=<w:h>` : Aspect ratio (`16:9`, `4:3`, `2.40:1`)',
+        '`--st=<link|this>` : Subtitle file',
+        '`--p=<SD|HD>` : Quick preset (`SD` 480p / `HD` 720p)',
+        '`--t="<title>"` : Custom title',
+    ]
+    description = '**Controls**\n' + '\n'.join(ctrl_lines) + '\n\n**Options**\n' + '\n'.join(opt_lines)
+    await _send_control(
+        ctx,
+        title=f'Help: @{bot_name}',
+        description=description,
+        color=EMBED_COLOR_INFO,
         footer=DEFAULT_FOOTER,
     )
 
@@ -1002,8 +1023,8 @@ async def cmd_join(ctx: commands.Context) -> None:
     if not ctx.guild:
         await _send_control(
             ctx,
-            title='Invalid Context',
-            description='Run this command inside a guild.',
+            title='Unavailable',
+            description='Use this command inside a server.',
             color=EMBED_COLOR_ERR,
         )
         return
@@ -1020,8 +1041,8 @@ async def cmd_join(ctx: commands.Context) -> None:
     )
     await _send_control(
         ctx,
-        title='Connected',
-        description=f'Joined voice channel **{vc.channel.name}**.',
+        title='Joined',
+        description=f'Joined **{vc.channel.name}**.',
         color=EMBED_COLOR_OK,
         footer=DEFAULT_FOOTER,
     )
@@ -1036,7 +1057,6 @@ async def _recover_voice_state(guild: discord.Guild, pin: dict[str, object], *, 
     if not isinstance(target_id, int):
         pin['recovering'] = False
         return
-    owner_id = pin.get('owner_id') if isinstance(pin.get('owner_id'), int) else None
     try:
         for attempt in range(1, 4):
             if pinned_voice.get(guild.id) is not pin:
@@ -1100,13 +1120,7 @@ async def _recover_voice_state(guild: discord.Guild, pin: dict[str, object], *, 
                         watermark=ENGINE_WATERMARK,
                         options=slate_opts,
                     )
-                    await _send_webhook_notice(
-                        owner_id,
-                        title='Auto-Recovered',
-                        description=f'Returned to **{target_channel.name}** and restored **No Live** standby.',
-                        color=EMBED_COLOR_LIST,
-                        footer=DEFAULT_FOOTER,
-                    )
+                    print(f'[GUARD] Auto-recovered to {target_channel.name} (No Live standby).')
                     return
 
                 prev_args = sess.get('args')
@@ -1147,14 +1161,7 @@ async def _recover_voice_state(guild: discord.Guild, pin: dict[str, object], *, 
                 sess['started_mono'] = time.monotonic()
                 if _resolve_tv_channel(prev_args.target) is None and resolved_meta is not None:
                     sess['resolved'] = resolved_meta
-                await _send_webhook_notice(
-                    owner_id,
-                    title='Auto-Recovered',
-                    description=f'Returned to **{target_channel.name}** and resumed **{label}**.',
-                    color=EMBED_COLOR_OK,
-                    footer=DEFAULT_FOOTER,
-                    thumbnail_url=_get_tv_logo(prev_args.target),
-                )
+                print(f'[GUARD] Auto-recovered to {target_channel.name} and resumed {label}.')
                 return
             except Exception as exc:
                 print(f'[GUARD] Auto-recovery failed (attempt {attempt}/3): {type(exc).__name__}: {exc}')
@@ -1247,7 +1254,7 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
     else:
         resolved_target = parsed_args.target or DEFAULT_STREAM_URL
 
-    audio_target = parsed_args.audio_target or STREAM_OPTIONS.audio_target
+    audio_target = parsed_args.audio_target or _default_audio_target(resolved_target)
 
     vc = await _ensure_voice(ctx)
     if vc is None:
@@ -1263,7 +1270,7 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
         status_msg = await _send_control(
             ctx,
             title='Standby',
-            description='Starting standby screen: **No Live**',
+            description='Preparing **No Live** screen...',
             color=EMBED_COLOR_INFO,
         )
         try:
@@ -1284,11 +1291,11 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
                 audio_target=audio_target,
             )
             await status_msg.edit(
-                title='Go Live Standby',
+                title='Standby',
                 description=(
                     f'Screen: **No Live**\n'
-                    f'Audio: `{audio_target}` | DAVE ready: `{stream_client.dave_ready}`\n'
-                    'Send `!live <kode | url | query>` to switch seamlessly.'
+                    f'Audio: **{_format_audio_label(audio_target)}**\n'
+                    'Send `!live <channel | link | search>` to start watching.'
                 ),
                 color=EMBED_COLOR_LIST,
                 footer=DEFAULT_FOOTER,
@@ -1297,7 +1304,7 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
             print(f'[LIVE] Failed to start standby slate: {exc}')
             await status_msg.edit(
                 title='Standby Failed',
-                description='Failed to start standby screen. Check terminal logs.',
+                description='Could not open the standby screen.',
                 color=EMBED_COLOR_ERR,
             )
         return
@@ -1317,7 +1324,7 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
             and prev_args_obj.subtitle == parsed_args.subtitle
             and prev_args_obj.preset == parsed_args.preset
         )
-        old_audio_target = prev_args_obj.audio_target or STREAM_OPTIONS.audio_target
+        old_audio_target = prev_args_obj.audio_target or _default_audio_target(resolved_target)
         if video_unchanged and audio_target != old_audio_target:
             try:
                 await stream_client.switch_audio_target(audio_target)
@@ -1332,8 +1339,8 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
                 )
                 await _send_control(
                     ctx,
-                    title='Audio Route Updated',
-                    description=f'Switched audio route to `{audio_target}` seamlessly (no restart).',
+                    title='Audio Updated',
+                    description=f'Audio switched to **{_format_audio_label(audio_target)}**.',
                     color=EMBED_COLOR_OK,
                     footer=DEFAULT_FOOTER,
                     thumbnail_url=tv_logo,
@@ -1343,15 +1350,15 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
                 await _send_control(
                     ctx,
                     title='Audio Switch Failed',
-                    description='Failed to switch audio route. Kept current stream running.',
+                    description='Could not switch audio. Keeping the current stream.',
                     color=EMBED_COLOR_ERR,
                 )
             return
 
     status_msg = await _send_control(
         ctx,
-        title=f'{action_label} Stream',
-        description=f'Target: `{display_label}`\nAudio: `{audio_target}`',
+        title=action_label,
+        description=f'**{display_label}**\nAudio: **{_format_audio_label(audio_target)}**',
         color=EMBED_COLOR_INFO,
         thumbnail_url=tv_logo,
     )
@@ -1436,6 +1443,7 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
             _cleanup_temp_file(old_sub_path)
         active_sessions[ctx.guild.id] = {
             'args': parsed_args,
+            'label': label,
             'resolved': resolved_meta if tv_entry is None else None,
             'is_live': bool(resolved_meta.get('is_live')) if resolved_meta else False,
             'offset_s': resume_seconds or 0.0,
@@ -1451,34 +1459,29 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
             audio_target=audio_target,
         )
         has_audio = probe.has_audio or bool(opts.audio_source)
-        audio_state = (
-            f'{audio_target} (split)' if opts.audio_source else (audio_target if has_audio else 'no audio track')
-        )
+        audio_label = _format_audio_label(audio_target, has_audio)
         if probe.has_video:
             eff_w = getattr(stream_client._streamer, 'effective_width', probe.width or '?')
             eff_h = getattr(stream_client._streamer, 'effective_height', probe.height or '?')
             eff_fps = getattr(stream_client._streamer, 'effective_fps', probe.fps or opts.fps)
-            source_label = f'{probe.video_codec or "?"} {eff_w}x{eff_h}'
             fps_label = f'{float(eff_fps):.2f}'.rstrip('0').rstrip('.')
-        elif probe.has_audio and opts.audio_visualizer != 'none':
-            source_label = f'audio-only ({opts.audio_visualizer} {opts.visualizer_width}x{opts.visualizer_height})'
-            fps_label = str(opts.visualizer_fps)
+            quality_label = f'{eff_w}x{eff_h} | {fps_label} fps'
+            active_sessions[ctx.guild.id]['quality'] = quality_label
         elif probe.has_audio:
-            source_label = 'audio-only (256x144 dark)'
-            fps_label = '2'
+            quality_label = 'Audio Only'
+            active_sessions[ctx.guild.id]['quality'] = quality_label
         else:
-            source_label = 'unknown (probe failed)'
-            fps_label = '?'
-        sub_label = ' | Sub: `on`' if active_sub_path else ''
-        ar_label = f' | AR: `{opts.aspect_ratio}`' if opts.aspect_ratio else ''
-        seek_label = f' | At: `{int(resume_seconds // 60):02d}:{int(resume_seconds % 60):02d}`' if resume_seconds else ''
+            quality_label = 'Live'
+            active_sessions[ctx.guild.id]['quality'] = quality_label
+        sub_label = ' | Subtitles: On' if active_sub_path else ''
+        ar_label = f' | Ratio: {opts.aspect_ratio}' if opts.aspect_ratio else ''
+        seek_label = f' | From: {int(resume_seconds // 60):02d}:{int(resume_seconds % 60):02d}' if resume_seconds else ''
         await status_msg.edit(
-            title='Live Streaming',
+            title='Now Playing',
             description=(
                 f'**{label}**\n'
-                f'Source: `{source_label}` | '
-                f'FPS: `{fps_label}`{ar_label}{sub_label}{seek_label}\n'
-                f'Audio: `{audio_state}` | Codec: `{opts.codec}` | DAVE ready: `{stream_client.dave_ready}`'
+                f'Quality: `{quality_label}`{ar_label}{sub_label}{seek_label}\n'
+                f'Audio: **{audio_label}**'
             ),
             color=EMBED_COLOR_OK,
             footer=DEFAULT_FOOTER,
@@ -1490,7 +1493,7 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
         if use_seamless and stream_client.is_playing():
             await status_msg.edit(
                 title='Update Failed',
-                description='Failed to apply update; kept current stream running.',
+                description='Could not apply that change. Keeping the current stream.',
                 color=EMBED_COLOR_ERR,
                 thumbnail_url=tv_logo,
             )
@@ -1514,8 +1517,8 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
             except Exception:
                 pass
         await status_msg.edit(
-            title='Stream Failed',
-            description='Failed to start live stream. Returned to No Live standby.',
+            title='Unable to Play',
+            description='Could not start this stream. Back to **No Live**.',
             color=EMBED_COLOR_ERR,
         )
 
@@ -1535,7 +1538,7 @@ async def cmd_cam(ctx: commands.Context, *, target: str = '') -> None:
         await _send_control(
             ctx,
             title='Usage',
-            description='`!cam <kode | url | query>` (or set `STREAM_URL`).',
+            description='`!cam <channel | link | search>`',
             color=EMBED_COLOR_LIST,
         )
         return
@@ -1549,8 +1552,8 @@ async def cmd_cam(ctx: commands.Context, *, target: str = '') -> None:
     display_label = parsed_args.title or (tv_entry[1] if tv_entry else resolved_target)
     status_msg = await _send_control(
         ctx,
-        title='Preparing Camera',
-        description=f'Target: `{display_label}`',
+        title='Loading Camera',
+        description=f'**{display_label}**',
         color=EMBED_COLOR_INFO,
         thumbnail_url=tv_logo,
     )
@@ -1566,16 +1569,12 @@ async def cmd_cam(ctx: commands.Context, *, target: str = '') -> None:
         if ctx.guild:
             _set_voice_pin(ctx.guild.id, vc.channel.id, ctx.author.id, resume_live=False, was_standby=False)
         has_audio = probe.has_audio or bool(opts.audio_source)
-        audio_state = 'enabled (split)' if opts.audio_source else ('enabled' if has_audio else 'no audio track')
+        audio_label = 'On' if has_audio else 'No Audio'
         fps_label = f'{probe.fps:.2f}'.rstrip('0').rstrip('.') if probe.fps else str(opts.fps)
+        quality_label = f'{probe.width or "?"}x{probe.height or "?"} | {fps_label} fps' if probe.has_video else 'Audio Only'
         await status_msg.edit(
-            title='Camera Streaming',
-            description=(
-                f'**{label}**\n'
-                f'Source: `{probe.video_codec or "?"} {probe.width or "?"}x{probe.height or "?"}` | '
-                f'FPS: `{fps_label}`\n'
-                f'Audio: `{audio_state}` | Codec: `{opts.codec}`'
-            ),
+            title='Camera Live',
+            description=f'**{label}**\nQuality: `{quality_label}`\nAudio: **{audio_label}**',
             color=EMBED_COLOR_OK,
             footer=DEFAULT_FOOTER,
             thumbnail_url=tv_logo,
@@ -1585,7 +1584,7 @@ async def cmd_cam(ctx: commands.Context, *, target: str = '') -> None:
         print(f'[CAM] Failed to start camera stream: {exc}')
         await status_msg.edit(
             title='Camera Failed',
-            description='Failed to start camera stream. Check terminal logs.',
+            description='Could not start camera playback.',
             color=EMBED_COLOR_ERR,
         )
 
@@ -1596,24 +1595,53 @@ async def cmd_status(ctx: commands.Context) -> None:
         return
     stream_client = active_streams.get(ctx.guild.id)
     if stream_client is not None:
-        stats = stream_client.stream_stats
+        sess = active_sessions.get(ctx.guild.id)
+        if sess is not None and isinstance(sess.get('args'), LiveCommandArgs):
+            s_args = sess['args']
+            assert isinstance(s_args, LiveCommandArgs)
+            label = str(sess.get('label') or s_args.title or s_args.target)
+            quality = str(sess.get('quality') or 'Live')
+            audio_target = s_args.audio_target or _default_audio_target(s_args.target)
+            state_label = 'Paused' if stream_client.is_paused() else ('Playing' if stream_client.is_playing() else 'Idle')
+            if sess.get('is_live') or _resolve_tv_channel(s_args.target) is not None:
+                time_label = 'Live'
+            else:
+                base_off = float(sess.get('offset_s', 0.0))  # type: ignore[arg-type]
+                started = float(sess.get('started_mono', time.monotonic()))  # type: ignore[arg-type]
+                elapsed = max(0, int(base_off + (time.monotonic() - started)))
+                time_label = f'{elapsed // 60:02d}:{elapsed % 60:02d}'
+            await _send_control(
+                ctx,
+                title='Now Playing',
+                description=(
+                    f'**{label}**\n'
+                    f'Quality: `{quality}` | Time: `{time_label}`\n'
+                    f'Audio: **{_format_audio_label(audio_target)}** | Status: **{state_label}**'
+                ),
+                color=EMBED_COLOR_OK,
+                footer=DEFAULT_FOOTER,
+                thumbnail_url=_get_tv_logo(s_args.target),
+            )
+            return
         await _send_control(
             ctx,
-            title='Go Live Stats',
-            description=f'```\n{stats}\n```',
-            color=EMBED_COLOR_INFO,
+            title='Status',
+            description='Screen: **No Live**\nStatus: **Standby**',
+            color=EMBED_COLOR_LIST,
+            footer=DEFAULT_FOOTER,
         )
         return
     vc = ctx.guild.voice_client
     if isinstance(vc, discord.VideoVoiceClient) and vc.is_playing_video():
         await _send_control(
             ctx,
-            title='Camera Stats',
-            description=f'```\n{vc.video_stats}\n```',
-            color=EMBED_COLOR_INFO,
+            title='Status',
+            description='Mode: **Camera**\nStatus: **Playing**',
+            color=EMBED_COLOR_OK,
+            footer=DEFAULT_FOOTER,
         )
         return
-    await _send_control(ctx, title='Status', description='No active video stream.', color=EMBED_COLOR_WARN)
+    await _send_control(ctx, title='Status', description='Nothing is playing right now.', color=EMBED_COLOR_WARN)
 
 
 @bot.command(name='stop')
@@ -1638,8 +1666,8 @@ async def cmd_stop(ctx: commands.Context) -> None:
         await bot.loop.run_in_executor(None, vc.stop_video)
     await _send_control(
         ctx,
-        title='Stream Stopped',
-        description='Stream stopped. Bot remains in voice.',
+        title='Stopped',
+        description='Playback stopped. Still in voice.',
         color=EMBED_COLOR_WARN,
     )
 
@@ -1664,7 +1692,7 @@ async def cmd_leave(ctx: commands.Context) -> None:
             await asyncio.wait_for(vc.disconnect(force=True), timeout=5.0)
         except Exception as exc:
             print(f'[LEAVE] Voice disconnect warning: {type(exc).__name__}')
-    await _send_control(ctx, title='Disconnected', description='Left the voice channel.', color=EMBED_COLOR_WARN)
+    await _send_control(ctx, title='Left Voice', description='Disconnected from voice.', color=EMBED_COLOR_WARN)
 
 
 def _register_tv_shortcut(code: str) -> None:
