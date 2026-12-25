@@ -381,11 +381,20 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
             f'{audio_target} (split)' if opts.audio_source else (audio_target if has_audio else 'no audio track')
         )
         mode_label = 'yt-dlp' if via_ytdlp else 'direct'
-        fps_label = f'{probe.fps:.2f}'.rstrip('0').rstrip('.') if probe.fps else str(opts.fps)
+        source_label = (
+            f'{probe.video_codec or "?"} {probe.width or "?"}x{probe.height or "?"}'
+            if probe.has_video
+            else 'audio-only (2x2 black)'
+        )
+        fps_label = (
+            (f'{probe.fps:.2f}'.rstrip('0').rstrip('.') if probe.fps else str(opts.fps))
+            if probe.has_video
+            else '1'
+        )
         await status_msg.edit(
             content=(
                 f'Live streaming **{label}** (`{mode_label}`)\n'
-                f'Source: `{probe.video_codec or "?"} {probe.width or "?"}x{probe.height or "?"}` | '
+                f'Source: `{source_label}` | '
                 f'FPS: `{fps_label}` | Audio: `{audio_state}` | Codec: `{opts.codec}` | '
                 f'DAVE ready: `{stream_client.dave_ready}`'
             )

@@ -839,6 +839,21 @@ class VideoStreamingTests(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_audio_only_source_uses_minimal_2x2_black_video(self) -> None:
+        opts = StreamOptions(width=1920, height=1080, fps=60, match_source=True, codec='H264')
+        sender = RtpMediaSender(object(), codec='H264', fps=60)
+        streamer = FFmpegMediaStreamer('http://example.com/radio/playlist.m3u8', sender, opts)
+        streamer._apply_probe(MediaProbeInfo(has_video=False, has_audio=True, audio_codec='aac'))
+
+        self.assertEqual(streamer.effective_width, 2)
+        self.assertEqual(streamer.effective_height, 2)
+        self.assertEqual(streamer.effective_fps, 1.0)
+        cmd = streamer._build_video_cmd(is_network=True, audio_tcp_port=45680)
+        self.assertIn('color=c=black:s=2x2:r=1', cmd)
+        self.assertEqual(cmd[cmd.index('-map') + 1], '1:v:0')
+        self.assertIn('0:a:0', cmd)
+        self.assertIn('tcp://127.0.0.1:45680', cmd)
+
 
 if __name__ == '__main__':
     unittest.main()

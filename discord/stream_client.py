@@ -570,7 +570,7 @@ class StreamClient(StreamProtocol):
         has_audio = (probe.has_audio or bool(opts.audio_source)) and opts.include_audio
         await self._set_audio_speaking(has_audio, audio_target)
         await self.loop.run_in_executor(None, streamer.start)
-        if opts.stream_preview and opts.codec == 'H264' and self.stream.is_owner():
+        if opts.stream_preview and opts.codec == 'H264' and probe.has_video and self.stream.is_owner():
             self._cancel_preview_task()
             interval_s = max(15.0, float(opts.preview_interval_seconds))
             self._preview_task = self.loop.create_task(
@@ -623,8 +623,8 @@ class StreamClient(StreamProtocol):
                     continue
                 if self._last_preview_upload_mono is not None:
                     elapsed = self.loop.time() - self._last_preview_upload_mono
-                    if elapsed < 30.0:
-                        await asyncio.sleep(30.0 - elapsed)
+                    if elapsed < 60.0:
+                        await asyncio.sleep(60.0 - elapsed)
                         if self._streamer is not streamer or not streamer.is_running() or not self.is_connected():
                             break
                 try:
