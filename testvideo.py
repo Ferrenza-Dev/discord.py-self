@@ -41,6 +41,10 @@ WEBHOOK_URL = os.environ.get('WEBHOOK_URL', '').strip()
 WEBHOOK_USERNAME = os.environ.get('WEBHOOK_USERNAME', 'Moy Remote').strip() or 'Moy Remote'
 WEBHOOK_AVATAR_URL = os.environ.get('WEBHOOK_AVATAR_URL', '').strip()
 COMPONENTS_V2_FLAG = 1 << 15
+VOTE_TIMEOUT_SECONDS = max(5, int(os.environ.get('VOTE_TIMEOUT_SECONDS', '20') or '20'))
+VOTE_MIN_VIEWERS = max(2, int(os.environ.get('VOTE_MIN_VIEWERS', '2') or '2'))
+VOTE_YES_EMOJI = chr(0x2705)
+VOTE_NO_EMOJI = chr(0x274C)
 EMBED_COLOR_LIST = 0xFEE75C
 EMBED_COLOR_INFO = 0x5865F2
 EMBED_COLOR_OK = 0x57F287
@@ -212,21 +216,42 @@ STREAM_OPTIONS = discord.StreamOptions(
 
 bot = commands.Bot(
     command_prefix='!',
-    self_bot=ALLOWED_OWNER_ID is None,
-    user_bot=ALLOWED_OWNER_ID is not None,
+    self_bot=False,
+    user_bot=True,
     help_command=None,
 )
 active_streams: dict[int, discord.StreamClient] = {}
 active_sessions: dict[int, dict[str, object]] = {}
 pinned_voice: dict[int, dict[str, object]] = {}
+active_votes: dict[int, dict[str, object]] = {}
 
 
-def _is_authorized(ctx: commands.Context) -> bool:
+def _is_human_caller(ctx: commands.Context) -> bool:
+    return not ctx.author.bot and ctx.webhook_id is None
+
+
+def _is_owner(ctx: commands.Context) -> bool:
+    if not _is_human_caller(ctx):
+        return False
     if bot.user and ctx.author.id == bot.user.id:
         return True
     if ALLOWED_OWNER_ID is not None and ctx.author.id == ALLOWED_OWNER_ID:
         return True
     return False
+
+
+def _vc_human_viewers(channel: object) -> list[discord.Member]:
+    members = getattr(channel, 'members', ())
+    bot_id = bot.user.id if bot.user else None
+    return [m for m in members if not getattr(m, 'bot', False) and m.id != bot_id]
+
+
+def _is_bot_playing_media(guild: discord.Guild) -> bool:
+    sc = active_streams.get(guild.id)
+    if sc is not None and sc.is_playing() and guild.id in active_sessions:
+        return True
+    vc = guild.voice_client
+    return isinstance(vc, discord.VideoVoiceClient) and vc.is_playing_video()
 
 
 def _webhook_base_url() -> str:
@@ -316,11 +341,43 @@ class _ControlMessage:
         *,
         mention_id: int,
         webhook_msg_id: str | None = None,
+        webhook_channel_id: int | None = None,
         fallback_msg: discord.Message | None = None,
     ) -> None:
         self._mention_id = mention_id
         self._webhook_msg_id = webhook_msg_id
+        self._webhook_channel_id = webhook_channel_id
         self._fallback_msg = fallback_msg
+
+    @property
+    def message_id(self) -> int | None:
+        if self._webhook_msg_id and self._webhook_msg_id.isdigit():
+            return int(self._webhook_msg_id)
+        if self._fallback_msg is not None:
+            return self._fallback_msg.id
+        return None
+
+    async def fetch_discord_message(self, fallback_channel: object) -> discord.Message | None:
+        if self._fallback_msg is not None:
+            return self._fallback_msg
+        if not self._webhook_msg_id or not self._webhook_msg_id.isdigit():
+            return None
+        target_ch = None
+        if self._webhook_channel_id is not None:
+            target_ch = bot.get_channel(self._webhook_channel_id)
+            if target_ch is None:
+                try:
+                    target_ch = await bot.fetch_channel(self._webhook_channel_id)
+                except Exception:
+                    target_ch = None
+        if target_ch is None:
+            target_ch = fallback_channel
+        if target_ch is not None and hasattr(target_ch, 'fetch_message'):
+            try:
+                return await target_ch.fetch_message(int(self._webhook_msg_id))
+            except Exception as exc:
+                print(f'[VOTE] Could not fetch message for reactions: {type(exc).__name__}')
+        return None
 
     async def edit(
         self,
@@ -392,7 +449,13 @@ async def _send_control(
         url = f'{base}?wait=true&with_components=true'
         res = await asyncio.to_thread(_webhook_request_sync, 'POST', url, payload)
         if isinstance(res, dict) and res.get('id'):
-            return _ControlMessage(mention_id=mention_id, webhook_msg_id=str(res['id']))
+            ch_raw = res.get('channel_id')
+            ch_id = int(ch_raw) if isinstance(ch_raw, (str, int)) and str(ch_raw).isdigit() else None
+            return _ControlMessage(
+                mention_id=mention_id,
+                webhook_msg_id=str(res['id']),
+                webhook_channel_id=ch_id,
+            )
 
     text_parts = [mention]
     if title:
@@ -413,6 +476,207 @@ def _format_audio_label(audio_target: str, has_audio: bool = True) -> str:
     if not has_audio:
         return 'No Audio'
     return 'Mic' if audio_target == 'mic' else 'Stream'
+
+
+def _make_stream_after(
+    guild: discord.Guild,
+    stream_client: discord.StreamClient,
+    live_streamer_ref: dict[str, object],
+    slate_opts: discord.StreamOptions,
+):
+    async def _return_to_idle(expected: object) -> None:
+        if active_streams.get(guild.id) is not stream_client:
+            return
+        if stream_client._streamer is not expected or not stream_client.is_connected():
+            return
+        ended_sess = active_sessions.pop(guild.id, None)
+        if ended_sess:
+            _cleanup_temp_file(ended_sess.get('sub_path'))  # type: ignore[arg-type]
+        pin = pinned_voice.get(guild.id)
+        if pin is not None and pin.get('resume_live'):
+            pin['was_standby'] = True
+        try:
+            await stream_client.play_slate(
+                'No Live',
+                subtitle='Waiting for source',
+                spinner=False,
+                fps=DEFAULT_SLATE_FPS,
+                watermark=ENGINE_WATERMARK,
+                options=slate_opts,
+            )
+        except Exception as idle_exc:
+            print(f'[LIVE] Failed to return to No Live slate: {idle_exc}')
+
+    def _after(error: Exception | None) -> None:
+        if error:
+            print(f'[LIVE] Stream ended with error: {error}')
+        else:
+            print('[LIVE] Stream finished.')
+        expected = live_streamer_ref.get('streamer')
+        if expected is not None and not bot.is_closed():
+            asyncio.run_coroutine_threadsafe(_return_to_idle(expected), bot.loop)
+
+    return _after
+
+
+async def _run_change_vote(
+    ctx: commands.Context,
+    *,
+    viewers: list[discord.Member],
+    action_text: str,
+    thumbnail_url: str | None = None,
+) -> _ControlMessage | None:
+    guild = ctx.guild
+    if guild is None:
+        return None
+    if guild.id in active_votes:
+        await _send_control(
+            ctx,
+            title='Vote In Progress',
+            description='Please wait for the current vote to finish.',
+            color=EMBED_COLOR_WARN,
+        )
+        return None
+
+    viewer_ids = {m.id for m in viewers}
+    yes_ids: set[int] = {ctx.author.id} if ctx.author.id in viewer_ids else set()
+    no_ids: set[int] = set()
+    required = (len(viewer_ids) // 2) + 1
+    no_limit = (len(viewer_ids) - required) + 1
+    changed = asyncio.Event()
+
+    def _vote_body(remaining_s: int) -> str:
+        return (
+            f'**{ctx.author.display_name}** wants to **{action_text}**\n'
+            f'React {VOTE_YES_EMOJI} to agree or {VOTE_NO_EMOJI} to decline.\n'
+            f'Votes: **{len(yes_ids)} / {required}** agree | **{len(no_ids)}** decline\n'
+            f'Time left: **{max(0, remaining_s)}s**'
+        )
+
+    vote_msg_ctrl = await _send_control(
+        ctx,
+        title='Vote to Change',
+        description=_vote_body(VOTE_TIMEOUT_SECONDS),
+        color=EMBED_COLOR_LIST,
+        footer=DEFAULT_FOOTER,
+        thumbnail_url=thumbnail_url,
+    )
+    msg_id = vote_msg_ctrl.message_id
+    if msg_id is None:
+        return None
+
+    vote_state: dict[str, object] = {
+        'message_id': msg_id,
+        'viewer_ids': viewer_ids,
+        'yes_ids': yes_ids,
+        'no_ids': no_ids,
+        'changed': changed,
+    }
+    active_votes[guild.id] = vote_state
+
+    try:
+        discord_msg = await vote_msg_ctrl.fetch_discord_message(ctx.channel)
+        if discord_msg is not None:
+            for emoji in (VOTE_YES_EMOJI, VOTE_NO_EMOJI):
+                try:
+                    await discord_msg.add_reaction(emoji)
+                except Exception as exc:
+                    print(f'[VOTE] Failed to add reaction: {type(exc).__name__}')
+
+        deadline = time.monotonic() + VOTE_TIMEOUT_SECONDS
+        last_edit = time.monotonic()
+        while True:
+            if len(yes_ids) >= required:
+                await vote_msg_ctrl.edit(
+                    title='Vote Passed',
+                    description=f'Switching: **{action_text}**',
+                    color=EMBED_COLOR_OK,
+                    footer=DEFAULT_FOOTER,
+                    thumbnail_url=thumbnail_url,
+                )
+                return vote_msg_ctrl
+            if len(no_ids) >= no_limit:
+                await vote_msg_ctrl.edit(
+                    title='Vote Declined',
+                    description=f'Keeping the current stream ({len(yes_ids)} / {required} agreed).',
+                    color=EMBED_COLOR_ERR,
+                    footer=DEFAULT_FOOTER,
+                    thumbnail_url=thumbnail_url,
+                )
+                return None
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                await vote_msg_ctrl.edit(
+                    title='Vote Timed Out',
+                    description=f'Not enough votes ({len(yes_ids)} / {required}). Keeping the current stream.',
+                    color=EMBED_COLOR_WARN,
+                    footer=DEFAULT_FOOTER,
+                    thumbnail_url=thumbnail_url,
+                )
+                return None
+
+            try:
+                await asyncio.wait_for(changed.wait(), timeout=min(5.0, remaining))
+                changed.clear()
+                should_edit = True
+            except asyncio.TimeoutError:
+                should_edit = (time.monotonic() - last_edit) >= 4.5
+
+            if should_edit:
+                rem_after = max(0, int(round(deadline - time.monotonic())))
+                if rem_after > 0 and len(yes_ids) < required and len(no_ids) < no_limit:
+                    await vote_msg_ctrl.edit(
+                        title='Vote to Change',
+                        description=_vote_body(rem_after),
+                        color=EMBED_COLOR_LIST,
+                        footer=DEFAULT_FOOTER,
+                        thumbnail_url=thumbnail_url,
+                    )
+                    last_edit = time.monotonic()
+    finally:
+        active_votes.pop(guild.id, None)
+
+
+def _handle_vote_reaction(payload: discord.RawReactionActionEvent, *, added: bool) -> None:
+    guild_id = payload.guild_id
+    if guild_id is None:
+        return
+    vote = active_votes.get(guild_id)
+    if vote is None or payload.message_id != vote.get('message_id'):
+        return
+    viewer_ids = vote.get('viewer_ids')
+    if not isinstance(viewer_ids, set) or payload.user_id not in viewer_ids:
+        return
+    emoji_str = str(payload.emoji)
+    yes_ids = vote['yes_ids']
+    no_ids = vote['no_ids']
+    changed = vote['changed']
+    assert isinstance(yes_ids, set) and isinstance(no_ids, set) and isinstance(changed, asyncio.Event)
+    if emoji_str == VOTE_YES_EMOJI:
+        if added:
+            no_ids.discard(payload.user_id)
+            yes_ids.add(payload.user_id)
+        else:
+            yes_ids.discard(payload.user_id)
+        changed.set()
+    elif emoji_str == VOTE_NO_EMOJI:
+        if added:
+            yes_ids.discard(payload.user_id)
+            no_ids.add(payload.user_id)
+        else:
+            no_ids.discard(payload.user_id)
+        changed.set()
+
+
+@bot.event
+async def on_raw_reaction_add(payload: discord.RawReactionActionEvent) -> None:
+    _handle_vote_reaction(payload, added=True)
+
+
+@bot.event
+async def on_raw_reaction_remove(payload: discord.RawReactionActionEvent) -> None:
+    _handle_vote_reaction(payload, added=False)
 
 
 def _get_tv_logo(target: str) -> str | None:
@@ -968,7 +1232,7 @@ def _make_slate_options(audio_target: str) -> discord.StreamOptions:
 
 @bot.command(name='list', aliases=['channels', 'tv'])
 async def cmd_list(ctx: commands.Context) -> None:
-    if not _is_authorized(ctx):
+    if not _is_human_caller(ctx):
         return
     tv_lines = [f'`{code}`  {label}' for code, (label, _url) in TV_CHANNELS.items()]
     description = '\n'.join(tv_lines) + '\n\nType `!<channel>` or `!live <channel>` to watch.'
@@ -983,7 +1247,7 @@ async def cmd_list(ctx: commands.Context) -> None:
 
 @bot.command(name='help', aliases=['commands'])
 async def cmd_help(ctx: commands.Context) -> None:
-    if not _is_authorized(ctx):
+    if not _is_human_caller(ctx):
         return
     bot_name = bot.user.display_name if bot.user else 'Bot'
     ctrl_lines = [
@@ -1006,7 +1270,11 @@ async def cmd_help(ctx: commands.Context) -> None:
         '`--p=<SD|HD>` : Quick preset (`SD` 480p / `HD` 720p)',
         '`--t="<title>"` : Custom title',
     ]
-    description = '**Controls**\n' + '\n'.join(ctrl_lines) + '\n\n**Options**\n' + '\n'.join(opt_lines)
+    note = (
+        f'\n\nWhen {VOTE_MIN_VIEWERS}+ viewers are watching, changing channels asks for a '
+        f'{VOTE_TIMEOUT_SECONDS}s reaction vote. Stop and leave require the host or a solo viewer.'
+    )
+    description = '**Controls**\n' + '\n'.join(ctrl_lines) + '\n\n**Options**\n' + '\n'.join(opt_lines) + note
     await _send_control(
         ctx,
         title=f'Help: @{bot_name}',
@@ -1018,7 +1286,7 @@ async def cmd_help(ctx: commands.Context) -> None:
 
 @bot.command(name='join')
 async def cmd_join(ctx: commands.Context) -> None:
-    if not _is_authorized(ctx):
+    if not _is_human_caller(ctx):
         return
     if not ctx.guild:
         await _send_control(
@@ -1028,6 +1296,16 @@ async def cmd_join(ctx: commands.Context) -> None:
             color=EMBED_COLOR_ERR,
         )
         return
+    existing_vc = ctx.guild.voice_client
+    if not _is_owner(ctx) and existing_vc is not None and existing_vc.channel is not None:
+        if _is_bot_playing_media(ctx.guild.id) or len(_vc_human_viewers(existing_vc.channel)) >= VOTE_MIN_VIEWERS:
+            await _send_control(
+                ctx,
+                title='Busy',
+                description=f'Currently active in **{existing_vc.channel.name}**.',
+                color=EMBED_COLOR_WARN,
+            )
+            return
     vc = await _ensure_voice(ctx)
     if vc is None:
         return
@@ -1156,7 +1434,15 @@ async def _recover_voice_state(guild: discord.Guild, pin: dict[str, object], *, 
                 )
                 if pinned_voice.get(guild.id) is not pin or not stream_client.is_connected():
                     return
-                await stream_client.play(video_url, options=opts, seamless=stream_client.is_playing())
+                recover_streamer_ref: dict[str, object] = {}
+                recover_after = _make_stream_after(guild, stream_client, recover_streamer_ref, slate_opts)
+                await stream_client.play(
+                    video_url,
+                    options=opts,
+                    after=recover_after,
+                    seamless=stream_client.is_playing(),
+                )
+                recover_streamer_ref['streamer'] = stream_client._streamer
                 sess['offset_s'] = resume_seconds or 0.0
                 sess['started_mono'] = time.monotonic()
                 if _resolve_tv_channel(prev_args.target) is None and resolved_meta is not None:
@@ -1211,13 +1497,13 @@ async def on_voice_state_update(
 
 @bot.command(name='live', aliases=['dvideo', 'pvideo', 'playvideo', 'pv'])
 async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
-    if not _is_authorized(ctx):
+    if not _is_human_caller(ctx):
         return
     if not ctx.guild:
         await _send_control(
             ctx,
-            title='Invalid Context',
-            description='Run this command inside a guild.',
+            title='Unavailable',
+            description='Use this command inside a server.',
             color=EMBED_COLOR_ERR,
         )
         return
@@ -1255,6 +1541,45 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
         resolved_target = parsed_args.target or DEFAULT_STREAM_URL
 
     audio_target = parsed_args.audio_target or _default_audio_target(resolved_target)
+    tv_entry = _resolve_tv_channel(resolved_target) if resolved_target else None
+    tv_logo = _get_tv_logo(resolved_target) if resolved_target else None
+    display_label = (
+        parsed_args.title or (tv_entry[1] if tv_entry else resolved_target) if resolved_target else 'No Live'
+    )
+
+    existing_vc = ctx.guild.voice_client
+    author_vc = ctx.author.voice.channel if ctx.author.voice else None
+    if author_vc is None:
+        await _send_control(ctx, title='Voice Required', description='Join a voice channel first.', color=EMBED_COLOR_ERR)
+        return
+    if existing_vc is not None and existing_vc.channel is not None and author_vc.id != existing_vc.channel.id:
+        if not _is_owner(ctx):
+            await _send_control(
+                ctx,
+                title='Wrong Channel',
+                description=f'Join **{existing_vc.channel.name}** to control playback.',
+                color=EMBED_COLOR_WARN,
+            )
+            return
+
+    vote_ctrl: _ControlMessage | None = None
+    if existing_vc is not None and existing_vc.channel is not None and _is_bot_playing_media(ctx.guild.id):
+        viewers = _vc_human_viewers(existing_vc.channel)
+        if len(viewers) >= VOTE_MIN_VIEWERS:
+            if not resolved_target:
+                action_text = 'return to standby'
+            elif is_override:
+                action_text = 'change playback settings'
+            else:
+                action_text = f'play {display_label}'
+            vote_ctrl = await _run_change_vote(
+                ctx,
+                viewers=viewers,
+                action_text=action_text,
+                thumbnail_url=tv_logo,
+            )
+            if vote_ctrl is None:
+                return
 
     vc = await _ensure_voice(ctx)
     if vc is None:
@@ -1267,12 +1592,20 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
         old_sess = active_sessions.pop(ctx.guild.id, None)
         if old_sess:
             _cleanup_temp_file(old_sess.get('sub_path'))  # type: ignore[arg-type]
-        status_msg = await _send_control(
-            ctx,
-            title='Standby',
-            description='Preparing **No Live** screen...',
-            color=EMBED_COLOR_INFO,
-        )
+        if vote_ctrl is not None:
+            status_msg = vote_ctrl
+            await status_msg.edit(
+                title='Standby',
+                description='Preparing **No Live** screen...',
+                color=EMBED_COLOR_INFO,
+            )
+        else:
+            status_msg = await _send_control(
+                ctx,
+                title='Standby',
+                description='Preparing **No Live** screen...',
+                color=EMBED_COLOR_INFO,
+            )
         try:
             await stream_client.play_slate(
                 'No Live',
@@ -1355,13 +1688,22 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
                 )
             return
 
-    status_msg = await _send_control(
-        ctx,
-        title=action_label,
-        description=f'**{display_label}**\nAudio: **{_format_audio_label(audio_target)}**',
-        color=EMBED_COLOR_INFO,
-        thumbnail_url=tv_logo,
-    )
+    if vote_ctrl is not None:
+        status_msg = vote_ctrl
+        await status_msg.edit(
+            title=action_label,
+            description=f'**{display_label}**\nAudio: **{_format_audio_label(audio_target)}**',
+            color=EMBED_COLOR_INFO,
+            thumbnail_url=tv_logo,
+        )
+    else:
+        status_msg = await _send_control(
+            ctx,
+            title=action_label,
+            description=f'**{display_label}**\nAudio: **{_format_audio_label(audio_target)}**',
+            color=EMBED_COLOR_INFO,
+            thumbnail_url=tv_logo,
+        )
     new_sub_path: str | None = None
     active_sub_path: str | None = old_sub_path
     use_seamless = is_override and stream_client.is_playing()
@@ -1399,35 +1741,7 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
             return
         parsed_args.target = resolved_target
         live_streamer_ref: dict[str, object] = {}
-
-        async def _return_to_idle(expected: object) -> None:
-            if active_streams.get(ctx.guild.id) is not stream_client:
-                return
-            if stream_client._streamer is not expected or not stream_client.is_connected():
-                return
-            ended_sess = active_sessions.pop(ctx.guild.id, None)
-            if ended_sess:
-                _cleanup_temp_file(ended_sess.get('sub_path'))  # type: ignore[arg-type]
-            try:
-                await stream_client.play_slate(
-                    'No Live',
-                    subtitle='Waiting for source',
-                    spinner=False,
-                    fps=DEFAULT_SLATE_FPS,
-                    watermark=ENGINE_WATERMARK,
-                    options=slate_opts,
-                )
-            except Exception as idle_exc:
-                print(f'[LIVE] Failed to return to No Live slate: {idle_exc}')
-
-        def _after(error: Exception | None) -> None:
-            if error:
-                print(f'[LIVE] Stream ended with error: {error}')
-            else:
-                print('[LIVE] Stream finished.')
-            expected = live_streamer_ref.get('streamer')
-            if expected is not None and not bot.is_closed():
-                asyncio.run_coroutine_threadsafe(_return_to_idle(expected), bot.loop)
+        _after = _make_stream_after(ctx.guild, stream_client, live_streamer_ref, slate_opts)
 
         # Keep the Loading spinner (or current video) animating until the new source's first frame is ready.
         probe = await stream_client.play(
@@ -1525,7 +1839,10 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
 
 @bot.command(name='cam')
 async def cmd_cam(ctx: commands.Context, *, target: str = '') -> None:
-    if not _is_authorized(ctx):
+    if not _is_human_caller(ctx):
+        return
+    if not ctx.guild:
+        await _send_control(ctx, title='Unavailable', description='Use this command inside a server.', color=EMBED_COLOR_ERR)
         return
 
     try:
@@ -1543,20 +1860,57 @@ async def cmd_cam(ctx: commands.Context, *, target: str = '') -> None:
         )
         return
 
+    tv_entry = _resolve_tv_channel(resolved_target)
+    tv_logo = _get_tv_logo(resolved_target)
+    display_label = parsed_args.title or (tv_entry[1] if tv_entry else resolved_target)
+    existing_vc = ctx.guild.voice_client
+    author_vc = ctx.author.voice.channel if ctx.author.voice else None
+    if author_vc is None:
+        await _send_control(ctx, title='Voice Required', description='Join a voice channel first.', color=EMBED_COLOR_ERR)
+        return
+    if existing_vc is not None and existing_vc.channel is not None and author_vc.id != existing_vc.channel.id:
+        if not _is_owner(ctx):
+            await _send_control(
+                ctx,
+                title='Wrong Channel',
+                description=f'Join **{existing_vc.channel.name}** to control playback.',
+                color=EMBED_COLOR_WARN,
+            )
+            return
+
+    vote_ctrl: _ControlMessage | None = None
+    if existing_vc is not None and existing_vc.channel is not None and _is_bot_playing_media(ctx.guild.id):
+        viewers = _vc_human_viewers(existing_vc.channel)
+        if len(viewers) >= VOTE_MIN_VIEWERS:
+            vote_ctrl = await _run_change_vote(
+                ctx,
+                viewers=viewers,
+                action_text=f'switch camera to {display_label}',
+                thumbnail_url=tv_logo,
+            )
+            if vote_ctrl is None:
+                return
+
     vc = await _ensure_voice(ctx)
     if vc is None:
         return
 
-    tv_entry = _resolve_tv_channel(resolved_target)
-    tv_logo = _get_tv_logo(resolved_target)
-    display_label = parsed_args.title or (tv_entry[1] if tv_entry else resolved_target)
-    status_msg = await _send_control(
-        ctx,
-        title='Loading Camera',
-        description=f'**{display_label}**',
-        color=EMBED_COLOR_INFO,
-        thumbnail_url=tv_logo,
-    )
+    if vote_ctrl is not None:
+        status_msg = vote_ctrl
+        await status_msg.edit(
+            title='Loading Camera',
+            description=f'**{display_label}**',
+            color=EMBED_COLOR_INFO,
+            thumbnail_url=tv_logo,
+        )
+    else:
+        status_msg = await _send_control(
+            ctx,
+            title='Loading Camera',
+            description=f'**{display_label}**',
+            color=EMBED_COLOR_INFO,
+            thumbnail_url=tv_logo,
+        )
     temp_sub_path: str | None = None
     try:
         temp_sub_path = await _fetch_subtitle(ctx, parsed_args.subtitle)
@@ -1591,7 +1945,7 @@ async def cmd_cam(ctx: commands.Context, *, target: str = '') -> None:
 
 @bot.command(name='status')
 async def cmd_status(ctx: commands.Context) -> None:
-    if not _is_authorized(ctx) or not ctx.guild:
+    if not _is_human_caller(ctx) or not ctx.guild:
         return
     stream_client = active_streams.get(ctx.guild.id)
     if stream_client is not None:
@@ -1646,8 +2000,26 @@ async def cmd_status(ctx: commands.Context) -> None:
 
 @bot.command(name='stop')
 async def cmd_stop(ctx: commands.Context) -> None:
-    if not _is_authorized(ctx) or not ctx.guild:
+    if not _is_human_caller(ctx) or not ctx.guild:
         return
+    if not _is_owner(ctx):
+        cur_vc = ctx.guild.voice_client
+        author_vc = ctx.author.voice.channel if ctx.author.voice else None
+        is_solo_here = (
+            cur_vc is not None
+            and cur_vc.channel is not None
+            and author_vc is not None
+            and author_vc.id == cur_vc.channel.id
+            and len(_vc_human_viewers(cur_vc.channel)) <= 1
+        )
+        if not is_solo_here:
+            await _send_control(
+                ctx,
+                title='Restricted',
+                description='Only the host or a solo viewer can stop playback.',
+                color=EMBED_COLOR_WARN,
+            )
+            return
     pin = pinned_voice.get(ctx.guild.id)
     if pin is not None:
         pin['resume_live'] = False
@@ -1674,8 +2046,26 @@ async def cmd_stop(ctx: commands.Context) -> None:
 
 @bot.command(name='leave')
 async def cmd_leave(ctx: commands.Context) -> None:
-    if not _is_authorized(ctx) or not ctx.guild:
+    if not _is_human_caller(ctx) or not ctx.guild:
         return
+    if not _is_owner(ctx):
+        cur_vc = ctx.guild.voice_client
+        author_vc = ctx.author.voice.channel if ctx.author.voice else None
+        is_solo_here = (
+            cur_vc is not None
+            and cur_vc.channel is not None
+            and author_vc is not None
+            and author_vc.id == cur_vc.channel.id
+            and len(_vc_human_viewers(cur_vc.channel)) <= 1
+        )
+        if not is_solo_here:
+            await _send_control(
+                ctx,
+                title='Restricted',
+                description='Only the host or a solo viewer can make the bot leave.',
+                color=EMBED_COLOR_WARN,
+            )
+            return
     pinned_voice.pop(ctx.guild.id, None)
     old_sess = active_sessions.pop(ctx.guild.id, None)
     if old_sess:
