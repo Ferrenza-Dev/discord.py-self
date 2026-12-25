@@ -511,7 +511,9 @@ class StreamClient(StreamProtocol):
         audio_target = opts.audio_target
         audio_connection, audio_speaking_flag = self._resolve_audio_route(audio_target)
 
-        self._stop_active_streamer()
+        await self._stop_active_streamer_async()
+        if not self.is_connected():
+            raise ClientException('Stream client is not connected.')
         if self._sender is not None and old_target != audio_target:
             try:
                 await self._set_audio_speaking(False, old_target)
@@ -657,7 +659,9 @@ class StreamClient(StreamProtocol):
             return probe
 
         # Swap out any active FFmpeg streamer without tearing down the Go Live RTC/DAVE session.
-        self._stop_active_streamer()
+        await self._stop_active_streamer_async()
+        if not self.is_connected():
+            raise ClientException('Stream client is not connected.')
         if self._sender is not None and old_target != audio_target:
             try:
                 await self._set_audio_speaking(False, old_target)
@@ -720,6 +724,13 @@ class StreamClient(StreamProtocol):
         self._streamer = None
         if streamer is not None:
             streamer.stop()
+
+    async def _stop_active_streamer_async(self) -> None:
+        self._cancel_preview_task()
+        streamer = self._streamer
+        self._streamer = None
+        if streamer is not None:
+            await self.loop.run_in_executor(None, streamer.stop)
 
     async def _preview_loop(
         self,

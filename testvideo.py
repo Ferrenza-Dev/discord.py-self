@@ -999,6 +999,8 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
         # Show the animated spinner only when starting a new source, not during seamless overrides.
         if not use_seamless:
             await stream_client.play_slate('Loading...', spinner=True, options=slate_opts)
+            if active_streams.get(ctx.guild.id) is not stream_client or not stream_client.is_connected():
+                return
         prev_sub = (
             prev_session['args'].subtitle  # type: ignore[attr-defined]
             if (is_override and prev_session is not None)
@@ -1016,6 +1018,9 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
             start_time_seconds=resume_seconds,
             cached_resolved=cached_resolved,
         )
+        if active_streams.get(ctx.guild.id) is not stream_client or not stream_client.is_connected():
+            _cleanup_temp_file(new_sub_path)
+            return
         parsed_args.target = resolved_target
         live_streamer_ref: dict[str, object] = {}
 
