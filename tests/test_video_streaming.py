@@ -323,6 +323,88 @@ class VideoStreamingTests(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_default_live_cushion_cfr_and_audio_async(self) -> None:
+        opts = StreamOptions()
+        self.assertEqual(opts.live_start_index, -2)
+
+        sender = RtpMediaSender(object(), codec='H264', fps=25)
+        streamer = FFmpegMediaStreamer('https://example.com/live/stream.m3u8', sender, opts)
+        streamer._apply_probe(MediaProbeInfo(has_video=True, has_audio=True, width=1280, height=720, fps=25.0))
+        cmd = streamer._build_video_cmd(is_network=True, audio_tcp_port=45679)
+        self.assertEqual(cmd[cmd.index('-live_start_index') + 1], '-2')
+        self.assertEqual(cmd[cmd.index('-fps_mode') + 1], 'cfr')
+        self.assertEqual(cmd[cmd.index('-af') + 1], 'aresample=async=1:first_pts=0')
+
+        custom_opts = StreamOptions(extra_audio_options=['-af', 'volume=0.8'])
+        custom_streamer = FFmpegMediaStreamer('https://example.com/live/stream.m3u8', sender, custom_opts)
+        custom_audio = custom_streamer._build_audio_output_args('pipe:1')
+        self.assertEqual(custom_audio.count('-af'), 1)
+        self.assertEqual(custom_audio[custom_audio.index('-af') + 1], 'volume=0.8')
+
+    def test_shared_clock_rtcp_sender_reports_for_av(self) -> None:
+        sent_packets: list[bytes] = []
+        key = list(range(32))
+        enc = MediaTransportEncryptor(key, 'aead_xchacha20_poly1305_rtpsize')
+
+        class _FakeConn:
+            ssrc = 1000
+            video_codec = 'H264'
+            dave_protocol_version = 0
+            dave_session = None
+            can_encrypt = False
+
+            def get_video_ssrc(self) -> int:
+                return 1001
+
+            def get_transport_encryptor(self) -> MediaTransportEncryptor:
+                return enc
+
+            def send_packet(self, pkt: bytes) -> None:
+                sent_packets.append(pkt)
+
+        sender = RtpMediaSender(_FakeConn(), codec='H264', fps=25, rtcp_sender_reports=True)
+        origin_ntp = 3_900_000_000.25
+        sender.start_clock(origin_mono=100.0, origin_ntp=origin_ntp)
+
+        idr = b'\x00\x00\x00\x01\x65\x88\x84\x00\x10'
+        sender.send_video_frame(idr, 0.04, rtp_timestamp=90_000, media_time_s=1.0)
+        sender.send_audio_packet(b'\xf8\xff\xfe', rtp_timestamp=48_000, media_time_s=1.0)
+        # Immediate second packets should be throttled by the 2-second SR interval.
+        sender.send_video_frame(idr, 0.04, rtp_timestamp=93_600, media_time_s=1.04)
+        sender.send_audio_packet(b'\xf8\xff\xfe', rtp_timestamp=48_960, media_time_s=1.02)
+
+        self.assertEqual(sender.stats['rtcp_video_sr_sent'], 1)
+        self.assertEqual(sender.stats['rtcp_audio_sr_sent'], 1)
+
+        box = nacl.secret.Aead(bytes(key))
+        sr_entries: dict[int, tuple[float, int]] = {}
+        for pkt in sent_packets:
+            if len(pkt) >= 8 and pkt[0] == 0x80 and pkt[1] == 200:
+                header = pkt[:8]
+                _, _, _, ssrc = struct.unpack('>BBHI', header)
+                nonce = pkt[-4:] + b'\x00' * 20
+                body = box.decrypt(pkt[8:-4], header, nonce)
+                ntp_sec, ntp_frac, rtp_ts, _, _ = struct.unpack('>IIIII', body)
+                sr_entries[ssrc] = (ntp_sec + ntp_frac / (1 << 32), rtp_ts)
+
+        self.assertEqual(set(sr_entries.keys()), {1000, 1001})
+        self.assertAlmostEqual(sr_entries[1001][0], origin_ntp + 1.0, places=5)
+        self.assertAlmostEqual(sr_entries[1000][0], origin_ntp + 1.0, places=5)
+        self.assertEqual(sr_entries[1001][1], 90_000)
+        self.assertEqual(sr_entries[1000][1], 48_000)
+
+    def test_shared_stall_reanchor_avoids_burst(self) -> None:
+        sender = RtpMediaSender(object(), codec='H264', fps=25)
+        streamer = FFmpegMediaStreamer('https://example.com/live/tv.m3u8', sender)
+        origin = streamer._wait_start_barrier(is_video=True)
+        # Simulate a 0.6s stall (past _MAX_CATCHUP_S) by moving the shared clock into the past.
+        streamer._clock_origin_mono = origin - 0.6
+        streamer._epoch_mono = origin - 0.6
+        aligned_video = streamer._pace_to_media_time(0.0)
+        aligned_audio = streamer._pace_to_media_time(0.0)
+        self.assertGreaterEqual(aligned_video, 0.55)
+        self.assertAlmostEqual(aligned_video, aligned_audio, delta=0.05)
+
 
 if __name__ == '__main__':
     unittest.main()

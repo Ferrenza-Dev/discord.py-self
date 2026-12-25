@@ -27,6 +27,7 @@ from __future__ import annotations
 import ctypes
 import json
 import logging
+import queue
 import re
 import socket
 import struct
@@ -91,6 +92,12 @@ _VIDEO_EXTENSION_PREAMBLE = b'\xbe\xde\x00\x01'
 _VIDEO_EXTENSION_PAYLOAD = b'\x51\x00\x00\x00'
 _NETWORK_PREFIXES = ('http://', 'https://', 'rtsp://', 'rtsps://', 'rtmp://', 'rtmps://', 'udp://', 'tcp://')
 _PLAYLIST_URL_RE = re.compile(r'\.(?:m3u8?|mpd)(?:$|[?#])', re.IGNORECASE)
+_VIDEO_QUEUE_MAXSIZE = 150
+_AUDIO_TCP_RCVBUF = 2 * 1024 * 1024
+_RTCP_SR_INTERVAL_S = 2.0
+_MAX_CATCHUP_S = 0.10
+_AV_START_BARRIER_TIMEOUT_S = 0.50
+_QUEUE_EOF = object()
 
 VIDEO_CODEC_PROFILES: Dict[str, Tuple[int, int]] = {
     'H264': (101, 102),
@@ -241,7 +248,7 @@ class StreamOptions:
     user_agent: Optional[str] = None
     audio_source: Optional[str] = None
     match_source: bool = False
-    live_start_index: Optional[int] = -1
+    live_start_index: Optional[int] = -2
     single_process_av: bool = True
 
     def __post_init__(self) -> None:
@@ -635,10 +642,15 @@ class RtpMediaSender:
         self.audio_seq = 0
         self.audio_timestamp = 0
 
-        self._sr_interval_packets = max(150, self.fps * 5 * 3)
         self._video_packets_total = 0
         self._video_bytes_total = 0
-        self._prev_sr_packets = 0
+        self._audio_packets_total = 0
+        self._audio_bytes_total = 0
+        self._sr_interval_s = _RTCP_SR_INTERVAL_S
+        self._last_video_sr_mono: Optional[float] = None
+        self._last_audio_sr_mono: Optional[float] = None
+        self._clock_origin_mono: Optional[float] = None
+        self._clock_origin_ntp: Optional[float] = None
         self._dave_ready_logged = False
         self._dave_pending_logged = False
 
@@ -649,11 +661,30 @@ class RtpMediaSender:
             'video_bytes_sent': 0,
             'audio_frames_sent': 0,
             'audio_packets_sent': 0,
+            'rtcp_video_sr_sent': 0,
+            'rtcp_audio_sr_sent': 0,
             'dave_encrypted_video_frames': 0,
             'dave_encrypted_audio_frames': 0,
             'dave_skipped_errors': 0,
             'udp_send_errors': 0,
         }
+
+    def start_clock(self, origin_mono: Optional[float] = None, *, origin_ntp: Optional[float] = None) -> float:
+        """Initialize the shared monotonic/NTP clock origin used by A/V RTCP sender reports."""
+        with self._lock:
+            if self._clock_origin_mono is None:
+                self._clock_origin_mono = time.monotonic() if origin_mono is None else origin_mono
+                self._clock_origin_ntp = (time.time() + _NTP_EPOCH_OFFSET) if origin_ntp is None else origin_ntp
+            return self._clock_origin_mono
+
+    def _ntp_timestamp_for(self, media_time_s: Optional[float]) -> float:
+        with self._lock:
+            if self._clock_origin_mono is None or self._clock_origin_ntp is None:
+                self._clock_origin_mono = time.monotonic()
+                self._clock_origin_ntp = time.time() + _NTP_EPOCH_OFFSET
+            if media_time_s is not None:
+                return self._clock_origin_ntp + media_time_s
+            return self._clock_origin_ntp + max(0.0, time.monotonic() - self._clock_origin_mono)
 
     def _get_encryptor(self) -> Optional[MediaTransportEncryptor]:
         getter = getattr(self.connection, 'get_transport_encryptor', None)
@@ -736,40 +767,73 @@ class RtpMediaSender:
                 self.stats['udp_send_errors'] += 1
             return False
 
-    def _maybe_send_rtcp_sr(self, encryptor: MediaTransportEncryptor, ssrc: int) -> None:
+    def _maybe_send_rtcp_sr(
+        self,
+        encryptor: MediaTransportEncryptor,
+        ssrc: int,
+        *,
+        is_video: bool,
+        rtp_timestamp: int,
+        packets_total: int,
+        bytes_total: int,
+        media_time_s: Optional[float] = None,
+    ) -> None:
         if not self.rtcp_sender_reports:
             return
-        if self._video_packets_total - self._prev_sr_packets < self._sr_interval_packets:
-            return
-        self._prev_sr_packets = self._video_packets_total
-        now = time.time() + _NTP_EPOCH_OFFSET
-        ntp_sec = int(now)
-        ntp_frac = int((now - ntp_sec) * (1 << 32)) & 0xFFFFFFFF
+        now_mono = time.monotonic()
+        with self._lock:
+            last_sr = self._last_video_sr_mono if is_video else self._last_audio_sr_mono
+            if last_sr is not None and (now_mono - last_sr) < self._sr_interval_s:
+                return
+            if is_video:
+                self._last_video_sr_mono = now_mono
+            else:
+                self._last_audio_sr_mono = now_mono
+
+        ntp_now = self._ntp_timestamp_for(media_time_s)
+        ntp_sec = int(ntp_now)
+        ntp_frac = int((ntp_now - ntp_sec) * (1 << 32)) & 0xFFFFFFFF
 
         header = struct.pack('>BBHI', 0x80, 200, 6, ssrc)
         body = struct.pack(
             '>IIIII',
             ntp_sec & 0xFFFFFFFF,
             ntp_frac,
-            self.video_timestamp & 0xFFFFFFFF,
-            self._video_packets_total & 0xFFFFFFFF,
-            self._video_bytes_total & 0xFFFFFFFF,
+            rtp_timestamp & 0xFFFFFFFF,
+            packets_total & 0xFFFFFFFF,
+            bytes_total & 0xFFFFFFFF,
         )
         try:
             packet = encryptor.encrypt_packet(header, body)
         except Exception as exc:
             _log.debug('Failed to build RTCP sender report: %s', exc)
             return
-        self._send_raw(packet)
+        if self._send_raw(packet):
+            stat_key = 'rtcp_video_sr_sent' if is_video else 'rtcp_audio_sr_sent'
+            with self._lock:
+                self.stats[stat_key] += 1
 
-    def send_video_frame(self, frame: bytes, frame_duration_s: float) -> int:
+    def send_video_frame(
+        self,
+        frame: bytes,
+        frame_duration_s: float,
+        *,
+        rtp_timestamp: Optional[int] = None,
+        media_time_s: Optional[float] = None,
+    ) -> int:
         encryptor = self._get_encryptor()
         if encryptor is None:
             return 0
 
+        if rtp_timestamp is not None:
+            frame_ts = rtp_timestamp & 0xFFFFFFFF
+        else:
+            frame_ts = self.video_timestamp & 0xFFFFFFFF
+        next_ts = (frame_ts + int(round(_RTP_VIDEO_CLOCK_RATE * frame_duration_s))) & 0xFFFFFFFF
+
         payload_frame = self._encrypt_dave_video(frame)
         if payload_frame is None:
-            self.video_timestamp = (self.video_timestamp + int(round(_RTP_VIDEO_CLOCK_RATE * frame_duration_s))) & 0xFFFFFFFF
+            self.video_timestamp = next_ts
             return 0
 
         active_codec = (getattr(self.connection, 'video_codec', None) or self.codec).upper()
@@ -783,6 +847,7 @@ class RtpMediaSender:
         if not chunks:
             return 0
 
+        self.video_timestamp = frame_ts
         ssrc = self._video_ssrc()
         pt = self._video_payload_type()
         use_ext = encryptor.mode == 'aead_xchacha20_poly1305_rtpsize'
@@ -793,7 +858,7 @@ class RtpMediaSender:
             self.video_seq = (self.video_seq + 1) & 0xFFFF
             byte0 = 0x90 if use_ext else 0x80
             byte1 = pt | (0x80 if is_last else 0x00)
-            rtp_header = struct.pack('>BBHII', byte0, byte1, self.video_seq, self.video_timestamp & 0xFFFFFFFF, ssrc)
+            rtp_header = struct.pack('>BBHII', byte0, byte1, self.video_seq, frame_ts, ssrc)
 
             if use_ext:
                 aad = rtp_header + _VIDEO_EXTENSION_PREAMBLE
@@ -809,29 +874,49 @@ class RtpMediaSender:
 
         self._video_packets_total += packets_sent
         self._video_bytes_total = (self._video_bytes_total + bytes_sent) & 0xFFFFFFFF
-        self._maybe_send_rtcp_sr(encryptor, ssrc)
+        self._maybe_send_rtcp_sr(
+            encryptor,
+            ssrc,
+            is_video=True,
+            rtp_timestamp=frame_ts,
+            packets_total=self._video_packets_total,
+            bytes_total=self._video_bytes_total,
+            media_time_s=media_time_s,
+        )
 
-        self.video_timestamp = (self.video_timestamp + int(round(_RTP_VIDEO_CLOCK_RATE * frame_duration_s))) & 0xFFFFFFFF
+        self.video_timestamp = next_ts
         with self._lock:
             self.stats['video_frames_sent'] += 1
             self.stats['video_packets_sent'] += packets_sent
             self.stats['video_bytes_sent'] += bytes_sent
         return packets_sent
 
-    def send_audio_packet(self, opus_frame: bytes, *, audio_level: int = RTP_AUDIO_LEVEL_SILENCE) -> bool:
+    def send_audio_packet(
+        self,
+        opus_frame: bytes,
+        *,
+        audio_level: int = RTP_AUDIO_LEVEL_SILENCE,
+        rtp_timestamp: Optional[int] = None,
+        media_time_s: Optional[float] = None,
+    ) -> bool:
         encryptor = self._get_encryptor()
         if encryptor is None:
             return False
 
+        if rtp_timestamp is not None:
+            pkt_ts = rtp_timestamp & 0xFFFFFFFF
+        else:
+            pkt_ts = self.audio_timestamp & 0xFFFFFFFF
+        next_ts = (pkt_ts + opus.Encoder.SAMPLES_PER_FRAME) & 0xFFFFFFFF
+
         payload = self._encrypt_dave_audio(opus_frame)
         if payload is None:
-            self.audio_timestamp = (self.audio_timestamp + opus.Encoder.SAMPLES_PER_FRAME) & 0xFFFFFFFF
+            self.audio_timestamp = next_ts
             return False
 
+        self.audio_timestamp = pkt_ts
         self.audio_seq = (self.audio_seq + 1) & 0xFFFF
-        base_header = struct.pack(
-            '>BBHII', 0x80, 0x78, self.audio_seq, self.audio_timestamp & 0xFFFFFFFF, self.connection.ssrc
-        )
+        base_header = struct.pack('>BBHII', 0x80, 0x78, self.audio_seq, pkt_ts, self.connection.ssrc)
         ext_payload = _audio_rtp_extension_payload(self.speaking_flag, audio_level=audio_level)
         if encryptor.mode == 'aead_xchacha20_poly1305_rtpsize' and ext_payload:
             aad = _rtp_header_with_one_byte_extensions(base_header, ext_payload)
@@ -842,11 +927,22 @@ class RtpMediaSender:
 
         wire_packet = encryptor.encrypt_packet(aad, plaintext)
         ok = self._send_raw(wire_packet)
-        self.audio_timestamp = (self.audio_timestamp + opus.Encoder.SAMPLES_PER_FRAME) & 0xFFFFFFFF
         if ok:
+            self._audio_packets_total += 1
+            self._audio_bytes_total = (self._audio_bytes_total + len(wire_packet)) & 0xFFFFFFFF
+            self._maybe_send_rtcp_sr(
+                encryptor,
+                self.connection.ssrc,
+                is_video=False,
+                rtp_timestamp=pkt_ts,
+                packets_total=self._audio_packets_total,
+                bytes_total=self._audio_bytes_total,
+                media_time_s=media_time_s,
+            )
             with self._lock:
                 self.stats['audio_frames_sent'] += 1
                 self.stats['audio_packets_sent'] += 1
+        self.audio_timestamp = next_ts
         return ok
 
 
@@ -875,7 +971,15 @@ class FFmpegMediaStreamer:
         self._audio_listen_sock: Optional[socket.socket] = None
         self._audio_conn: Optional[socket.socket] = None
         self._video_thread: Optional[threading.Thread] = None
+        self._video_reader_thread: Optional[threading.Thread] = None
         self._audio_thread: Optional[threading.Thread] = None
+        self._video_queue: queue.Queue[Any] = queue.Queue(maxsize=_VIDEO_QUEUE_MAXSIZE)
+        self._video_ready = threading.Event()
+        self._audio_ready = threading.Event()
+        self._expect_audio = False
+        self._clock_lock = threading.Lock()
+        self._clock_origin_mono: Optional[float] = None
+        self._epoch_mono: Optional[float] = None
         self._stderr_tail: deque[str] = deque(maxlen=25)
         self._error: Optional[Exception] = None
         self._finished = False
@@ -993,7 +1097,7 @@ class FFmpegMediaStreamer:
                 f'pad={opts.width}:{opts.height}:(ow-iw)/2:(oh-ih)/2,format=yuv420p'
             )
 
-        args.extend(['-vf', vf])
+        args.extend(['-vf', vf, '-fps_mode', 'cfr'])
         if not self._preserve_native_fps:
             fps_arg = str(int(round(self.effective_fps)))
             args.extend(['-r', fps_arg])
@@ -1069,19 +1173,26 @@ class FFmpegMediaStreamer:
 
     def _build_audio_output_args(self, target: str) -> List[str]:
         opts = self.options
+        extra = list(opts.extra_audio_options) if opts.extra_audio_options else []
         args: List[str] = [
             '-map',
             '0:a:0',
             '-vn',
-            '-f',
-            's16le',
-            '-ar',
-            str(_RTP_AUDIO_CLOCK_RATE),
-            '-ac',
-            '2',
         ]
-        if opts.extra_audio_options:
-            args.extend(opts.extra_audio_options)
+        if '-af' not in extra and '-filter:a' not in extra:
+            args.extend(['-af', 'aresample=async=1:first_pts=0'])
+        args.extend(
+            [
+                '-f',
+                's16le',
+                '-ar',
+                str(_RTP_AUDIO_CLOCK_RATE),
+                '-ac',
+                '2',
+            ]
+        )
+        if extra:
+            args.extend(extra)
         args.append(target)
         return args
 
@@ -1108,6 +1219,7 @@ class FFmpegMediaStreamer:
         has_audio_input = bool(audio_source) or probe.has_audio
         opus_ready = self.options.include_audio and has_audio_input and _ensure_opus_loaded()
         use_single_av = bool(opus_ready and not audio_source and self.options.single_process_av)
+        self._expect_audio = opus_ready
 
         _acquire_high_res_timer()
         self._timer_acquired = True
@@ -1179,14 +1291,77 @@ class FFmpegMediaStreamer:
         self._video_thread.start()
         return probe
 
-    def _run_video_loop(self, proc: subprocess.Popen[bytes], is_network: bool) -> None:
-        frame_duration = 1.0 / max(1.0, self.effective_fps)
-        next_frame_time = time.monotonic()
-        stdout = proc.stdout
-        try:
-            if stdout is None:
-                raise RuntimeError('FFmpeg video stdout pipe is unavailable')
+    def _wait_start_barrier(self, *, is_video: bool) -> float:
+        if is_video:
+            self._video_ready.set()
+            sibling = self._audio_ready if self._expect_audio else None
+        else:
+            self._audio_ready.set()
+            sibling = self._video_ready
 
+        if sibling is not None and not sibling.is_set():
+            deadline = time.monotonic() + _AV_START_BARRIER_TIMEOUT_S
+            while not sibling.is_set() and not self._stop_event.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                sibling.wait(timeout=min(0.05, remaining))
+
+        with self._clock_lock:
+            if self._clock_origin_mono is None:
+                now = time.monotonic()
+                self._clock_origin_mono = now
+                self._epoch_mono = now
+                self.sender.start_clock(now)
+            return self._clock_origin_mono
+
+    def _pace_to_media_time(self, media_time_s: float) -> float:
+        """Sleep until ``media_time_s`` on the shared clock and return aligned media wall time."""
+        while not self._pause_event.is_set() and not self._stop_event.is_set():
+            time.sleep(0.05)
+            with self._clock_lock:
+                if self._epoch_mono is not None:
+                    now_pause = time.monotonic()
+                    candidate = now_pause - media_time_s
+                    if candidate > self._epoch_mono:
+                        self._epoch_mono = candidate
+
+        with self._clock_lock:
+            if self._clock_origin_mono is None or self._epoch_mono is None:
+                now_init = time.monotonic()
+                self._clock_origin_mono = now_init
+                self._epoch_mono = now_init
+                self.sender.start_clock(now_init)
+            epoch_mono = self._epoch_mono
+            origin_mono = self._clock_origin_mono
+
+        now = time.monotonic()
+        target_mono = epoch_mono + media_time_s
+        sleep_time = target_mono - now
+        if sleep_time > 0:
+            time.sleep(sleep_time)
+        elif sleep_time < -_MAX_CATCHUP_S:
+            # Re-anchor the shared clock forward after a real stall so queued frames never burst.
+            with self._clock_lock:
+                candidate = now - media_time_s
+                if self._epoch_mono is None or candidate > self._epoch_mono:
+                    self._epoch_mono = candidate
+                epoch_mono = self._epoch_mono
+                origin_mono = self._clock_origin_mono or epoch_mono
+
+        return max(0.0, (epoch_mono + media_time_s) - origin_mono)
+
+    def _put_video_item(self, item: Any) -> bool:
+        while not self._stop_event.is_set():
+            try:
+                self._video_queue.put(item, timeout=0.1)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _run_video_reader(self, stdout: BinaryIO) -> None:
+        try:
             frames: Iterator[bytes]
             if self.options.codec == 'VP8':
                 frames = (frame for frame, _ in iter_ivf_frames(stdout))
@@ -1196,26 +1371,78 @@ class FFmpegMediaStreamer:
             for frame in frames:
                 if self._stop_event.is_set():
                     break
-                while not self._pause_event.is_set() and not self._stop_event.is_set():
-                    time.sleep(0.05)
-                    next_frame_time = time.monotonic()
+                if not self._put_video_item(frame):
+                    break
+        except Exception as exc:
+            if not self._stop_event.is_set():
+                self._error = exc
+                _log.exception('Error reading video stream for %s', self.source)
+        finally:
+            self._video_ready.set()
+            while True:
+                try:
+                    self._video_queue.put_nowait(_QUEUE_EOF)
+                    break
+                except queue.Full:
+                    if self._stop_event.is_set():
+                        break
+                    try:
+                        self._video_queue.get_nowait()
+                    except queue.Empty:
+                        pass
+
+    def _run_video_loop(self, proc: subprocess.Popen[bytes], is_network: bool) -> None:
+        del is_network
+        frame_duration = 1.0 / max(1.0, self.effective_fps)
+        stdout = proc.stdout
+        try:
+            if stdout is None:
+                raise RuntimeError('FFmpeg video stdout pipe is unavailable')
+
+            reader = threading.Thread(
+                target=self._run_video_reader,
+                args=(stdout,),
+                daemon=True,
+                name=f'stream-video-reader:{id(self):#x}',
+            )
+            self._video_reader_thread = reader
+            reader.start()
+
+            frame_index = 0
+            started = False
+            while not self._stop_event.is_set():
+                try:
+                    item = self._video_queue.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                if item is _QUEUE_EOF:
+                    break
+
+                if not started:
+                    started = True
+                    self._wait_start_barrier(is_video=True)
+                    if self._stop_event.is_set():
+                        break
+
+                media_time_s = frame_index * frame_duration
+                aligned_time_s = self._pace_to_media_time(media_time_s)
                 if self._stop_event.is_set():
                     break
 
-                now = time.monotonic()
-                sleep_time = next_frame_time - now
-                if sleep_time > 0:
-                    time.sleep(sleep_time)
-                elif is_network and sleep_time < -0.5:
-                    next_frame_time = now
-
-                self.sender.send_video_frame(frame, frame_duration)
-                next_frame_time += frame_duration
+                rtp_ts = int(round(aligned_time_s * _RTP_VIDEO_CLOCK_RATE)) & 0xFFFFFFFF
+                self.sender.send_video_frame(
+                    item,
+                    frame_duration,
+                    rtp_timestamp=rtp_ts,
+                    media_time_s=aligned_time_s,
+                )
+                frame_index += 1
         except Exception as exc:
             if not self._stop_event.is_set():
                 self._error = exc
                 _log.exception('Error in video streaming loop for %s', self.source)
         finally:
+            self._video_ready.set()
             self._cleanup_procs()
             if proc.returncode not in (None, 0) and not self._stop_event.is_set() and self._error is None:
                 if self._stderr_tail:
@@ -1248,6 +1475,10 @@ class FFmpegMediaStreamer:
             if addr[0] != '127.0.0.1':
                 conn.close()
                 return
+            try:
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, _AUDIO_TCP_RCVBUF)
+            except OSError:
+                pass
             with self._proc_lock:
                 self._audio_conn = conn
                 self._audio_listen_sock = None
@@ -1261,6 +1492,7 @@ class FFmpegMediaStreamer:
             if not self._stop_event.is_set():
                 _log.debug('Audio loopback listener stopped: %s', exc)
         finally:
+            self._audio_ready.set()
             if stream is not None:
                 try:
                     stream.close()
@@ -1274,6 +1506,7 @@ class FFmpegMediaStreamer:
 
     def _run_audio_loop(self, stdout: Optional[BinaryIO]) -> None:
         if stdout is None:
+            self._audio_ready.set()
             return
         frame_bytes = opus.Encoder.FRAME_SIZE
         frame_duration = opus.Encoder.FRAME_LENGTH / 1000.0
@@ -1288,36 +1521,44 @@ class FFmpegMediaStreamer:
             )
         except Exception as exc:
             _log.warning('Failed to initialize Opus encoder for stream audio: %s', exc)
+            self._audio_ready.set()
             return
 
-        next_time = time.monotonic()
+        frame_index = 0
+        started = False
         try:
             while not self._stop_event.is_set():
-                while not self._pause_event.is_set() and not self._stop_event.is_set():
-                    time.sleep(0.05)
-                    next_time = time.monotonic()
-                if self._stop_event.is_set():
-                    break
-
                 pcm = _read_exact(stdout, frame_bytes)
                 if len(pcm) < frame_bytes:
                     break
 
+                if not started:
+                    started = True
+                    self._wait_start_barrier(is_video=False)
+                    if self._stop_event.is_set():
+                        break
+
                 audio_level = _audio_level_from_pcm(pcm)
                 encoded = encoder.encode(pcm, opus.Encoder.SAMPLES_PER_FRAME)
 
-                now = time.monotonic()
-                sleep_time = next_time - now
-                if sleep_time > 0:
-                    time.sleep(sleep_time)
-                elif sleep_time < -0.5:
-                    next_time = now
+                media_time_s = frame_index * frame_duration
+                aligned_time_s = self._pace_to_media_time(media_time_s)
+                if self._stop_event.is_set():
+                    break
 
-                self.sender.send_audio_packet(encoded, audio_level=audio_level)
-                next_time += frame_duration
+                rtp_ts = int(round(aligned_time_s * _RTP_AUDIO_CLOCK_RATE)) & 0xFFFFFFFF
+                self.sender.send_audio_packet(
+                    encoded,
+                    audio_level=audio_level,
+                    rtp_timestamp=rtp_ts,
+                    media_time_s=aligned_time_s,
+                )
+                frame_index += 1
         except Exception as exc:
             if not self._stop_event.is_set():
                 _log.debug('Audio streaming loop stopped: %s', exc)
+        finally:
+            self._audio_ready.set()
 
     def _terminate_proc(self, proc: Optional[subprocess.Popen[bytes]]) -> None:
         if proc is None:
@@ -1376,7 +1617,7 @@ class FFmpegMediaStreamer:
         self._pause_event.set()
         self._cleanup_procs()
         current = threading.current_thread()
-        for thread in (self._video_thread, self._audio_thread):
+        for thread in (self._video_reader_thread, self._video_thread, self._audio_thread):
             if thread is not None and thread is not current and thread.is_alive():
                 thread.join(timeout=2.0)
         self._finished = True

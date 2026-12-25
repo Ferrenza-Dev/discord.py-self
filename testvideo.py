@@ -84,7 +84,7 @@ STREAM_OPTIONS = discord.StreamOptions(
     keyframe_interval_seconds=2.0,
     user_agent=DEFAULT_USER_AGENT,
     match_source=True,
-    live_start_index=-1,
+    live_start_index=-2,
     single_process_av=True,
 )
 
