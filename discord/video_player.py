@@ -1978,9 +1978,8 @@ def _build_slate_ffmpeg_cmd(
     duration_seconds: float,
     with_text: bool,
 ) -> List[str]:
-    gop = max(1, int(round(fps * duration_seconds)))
+    gop = max(1, min(int(round(fps)), int(round(fps * duration_seconds))))
     cmd = [ffmpeg_executable, '-y', '-hide_banner', '-loglevel', 'error']
-    cmd.extend(['-f', 'lavfi', '-i', f'color=c=#111318:s={width}x{height}:r={fps}:d={duration_seconds:.2f}'])
 
     if spinner:
         ring = max(64, min(140, int(round(min(width, height) * 0.145))))
@@ -1998,6 +1997,7 @@ def _build_slate_ffmpeg_cmd(
         b_expr = f'if({in_ring},242+3*{arc},24)'
         a_expr = f'if({in_ring},70+185*{arc},0)'
         ring_y = (height // 2 - int(ring * 0.83)) if with_text else ((height - ring) // 2)
+        cmd.extend(['-f', 'lavfi', '-i', f'color=c=#111318:s={width}x{height}:r={fps}:d={duration_seconds:.2f}'])
         cmd.extend(['-f', 'lavfi', '-i', f'color=c=black@0.0:s={ring}x{ring}:r={fps}:d={duration_seconds:.2f}'])
         fc = (
             f'[0:v]format=rgba[bg];'
@@ -2012,24 +2012,86 @@ def _build_slate_ffmpeg_cmd(
         fc += ',format=yuv420p[out]'
         cmd.extend(['-filter_complex', fc, '-map', '[out]'])
     else:
-        bar_w = max(60, int(round(width * 0.094)))
-        bar_y = height // 2 - int(round(height * 0.08))
-        vf_parts = [f'drawbox=x=(iw-{bar_w})/2:y={bar_y}:w={bar_w}:h=4:color=0x5865F2:t=fill']
+        # Animated standby backdrop: breathing radial glow, waving signal bars, sweeping shimmer line, fading subtitle.
+        gw = max(80, min(160, width // 8))
+        gw -= gw % 2
+        gh = max(48, min(90, height // 8))
+        gh -= gh % 2
+        gcx, gcy = gw / 2.0, gh / 2.0
+        g_rx = max(16.0, gw * 0.288)
+        g_ry = max(12.0, gh * 0.344)
+        g_rad = f'exp(-(pow((X-{gcx})/{g_rx:.1f},2)+pow((Y-{gcy})/{g_ry:.1f},2)))'
+        g_pulse = f'(0.65+0.35*sin(2*PI*T/{duration_seconds:.2f}))'
+        g_r = f'17+26*{g_rad}*{g_pulse}'
+        g_g = f'19+30*{g_rad}*{g_pulse}'
+        g_b = f'24+78*{g_rad}*{g_pulse}'
+
+        scale_f = height / 720.0
+        pw = max(100, int(round(200 * scale_f)))
+        pw -= pw % 2
+        ph = max(32, int(round(64 * scale_f)))
+        ph -= ph % 2
+        pcy = ph / 2.0
+        half_w = max(2, int(round(6 * scale_f)))
+        bar_base = max(4.0, 8.0 * scale_f)
+        bar_amp = max(6.0, 17.0 * scale_f)
+        bars_cond = []
+        for idx, frac in enumerate((0.14, 0.32, 0.50, 0.68, 0.86)):
+            cx = int(round(pw * frac))
+            phase = round(idx * 0.9, 2)
+            hh = f'({bar_base:.1f}+{bar_amp:.1f}*(0.5+0.5*sin(2*PI*T/{duration_seconds:.2f}-{phase})))'
+            bars_cond.append(f'(lte(abs(X-{cx}),{half_w})*lte(abs(Y-{pcy:.1f}),{hh}))')
+        bar_mask = 'min(1,' + '+'.join(bars_cond) + ')'
+        denom = max(12.0, 28.0 * scale_f)
+        b_a = f'if({bar_mask},235,0)'
+        b_r = f'if({bar_mask},88+75*(1-abs(Y-{pcy:.1f})/{denom:.1f}),17)'
+        b_g = f'if({bar_mask},101+80*(1-abs(Y-{pcy:.1f})/{denom:.1f}),19)'
+        b_b = f'if({bar_mask},242+10*(1-abs(Y-{pcy:.1f})/{denom:.1f}),24)'
+
+        sw = max(160, int(round(width * 0.281)))
+        sw -= sw % 2
+        sh = max(2, int(round(4 * scale_f)))
+        sh -= sh % 2
+        s_spread = max(24.0, sw * 0.161)
+        s_pos = f'(0.5-0.5*cos(2*PI*T/{duration_seconds:.2f}))*{sw}'
+        s_glow = f'exp(-pow((X-{s_pos})/{s_spread:.1f},2))'
+        s_r = f'min(255,48+180*{s_glow})'
+        s_g = f'min(255,56+160*{s_glow})'
+        s_b = f'min(255,112+143*{s_glow})'
+
+        bars_y = (
+            (height // 2 - int(round(116 * scale_f)))
+            if with_text
+            else (height // 2 - ph // 2 - int(round(14 * scale_f)))
+        )
+        line_y = (height // 2 + int(round(38 * scale_f))) if with_text else (height // 2 + int(round(28 * scale_f)))
+
+        cmd.extend(['-f', 'lavfi', '-i', f'color=c=#111318:s={gw}x{gh}:r={fps}:d={duration_seconds:.2f}'])
+        cmd.extend(['-f', 'lavfi', '-i', f'color=c=black@0.0:s={pw}x{ph}:r={fps}:d={duration_seconds:.2f}'])
+        cmd.extend(['-f', 'lavfi', '-i', f'color=c=#111318:s={sw}x{sh}:r={fps}:d={duration_seconds:.2f}'])
+        fc = (
+            f"[0:v]format=rgb24,geq=r='{g_r}':g='{g_g}':b='{g_b}',scale={width}:{height}:flags=bilinear,format=rgba[bg];"
+            f"[1:v]format=rgba,geq=r='{b_r}':g='{b_g}':b='{b_b}':a='{b_a}'[bars];"
+            f"[2:v]format=rgb24,geq=r='{s_r}':g='{s_g}':b='{s_b}',format=rgba[line];"
+            f'[bg][bars]overlay=(W-w)/2:{bars_y}[t1];'
+            f'[t1][line]overlay=(W-w)/2:{line_y}'
+        )
         if with_text and text:
             safe_text = _escape_drawtext(text)
             font_sz = max(28, int(round(height * 0.089)))
-            vf_parts.append(
-                f"drawtext=text='{safe_text}':fontsize={font_sz}:fontcolor=0xF2F3F5:x=(w-text_w)/2:y=(h-text_h)/2-2"
-            )
+            text_y = height // 2 - int(round(42 * scale_f))
+            fc += f",drawtext=text='{safe_text}':fontsize={font_sz}:fontcolor=0xF2F3F5:x=(w-text_w)/2:y={text_y}"
         if with_text and subtitle:
             safe_sub = _escape_drawtext(subtitle)
             sub_sz = max(14, int(round(height * 0.033)))
-            sub_y = height // 2 + int(round(height * 0.072))
-            vf_parts.append(
-                f"drawtext=text='{safe_sub}':fontsize={sub_sz}:fontcolor=0x949BA4:x=(w-text_w)/2:y={sub_y}"
+            sub_y = height // 2 + int(round(64 * scale_f))
+            sub_alpha = f'0.42+0.50*(0.5+0.5*sin(2*PI*t/{duration_seconds:.2f}))'
+            fc += (
+                f",drawtext=text='{safe_sub}':fontsize={sub_sz}:fontcolor=0xA5B4FC:"
+                f"alpha='{sub_alpha}':x=(w-text_w)/2:y={sub_y}"
             )
-        vf_parts.append('format=yuv420p')
-        cmd.extend(['-vf', ','.join(vf_parts)])
+        fc += ',format=yuv420p[out]'
+        cmd.extend(['-filter_complex', fc, '-map', '[out]'])
 
     if codec == 'VP8':
         cmd.extend(
@@ -2091,7 +2153,7 @@ def generate_slate_frames(
     fps: int = 25,
     codec: str = 'H264',
     spinner: bool = False,
-    duration_seconds: float = 1.0,
+    duration_seconds: Optional[float] = None,
     ffmpeg_executable: str = 'ffmpeg',
 ) -> List[bytes]:
     """Generate and cache a looping encoded idle or loading slate via FFmpeg ``lavfi``."""
@@ -2099,7 +2161,8 @@ def generate_slate_frames(
     w = max(160, int(width) - (int(width) % 2))
     h = max(120, int(height) - (int(height) % 2))
     safe_fps = max(1, min(60, int(fps)))
-    dur = max(0.5, min(3.0, float(duration_seconds)))
+    default_dur = 1.0 if spinner else 2.0
+    dur = max(0.5, min(4.0, float(default_dur if duration_seconds is None else duration_seconds)))
     cache_key = (ffmpeg_executable, norm_codec, w, h, safe_fps, text, subtitle, bool(spinner), round(dur, 2))
     with _SLATE_CACHE_LOCK:
         cached = _SLATE_CACHE.get(cache_key)
