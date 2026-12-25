@@ -799,6 +799,9 @@ class RtpMediaSender:
             'rtcp_nack_received': 0,
             'rtcp_pli_received': 0,
             'rtx_packets_sent': 0,
+            'rtcp_packets_seen': 0,
+            'rtcp_decrypt_errors': 0,
+            'rtcp_last_pt': 0,
             'dave_encrypted_video_frames': 0,
             'dave_encrypted_audio_frames': 0,
             'dave_skipped_errors': 0,
@@ -938,8 +941,11 @@ class RtpMediaSender:
         if len(data) < 12 or (data[0] >> 6) != 2:
             return
         pt = data[1]
-        if pt not in (200, 201, 205, 206):
+        if not (200 <= pt <= 207):
             return
+        with self._lock:
+            self.stats['rtcp_packets_seen'] += 1
+            self.stats['rtcp_last_pt'] = pt
         encryptor = self._get_encryptor()
         if encryptor is None:
             return
@@ -947,6 +953,8 @@ class RtpMediaSender:
         try:
             body = encryptor.decrypt_packet(header, data[8:])
         except Exception:
+            with self._lock:
+                self.stats['rtcp_decrypt_errors'] += 1
             return
 
         # Parse the first RTCP sub-packet and any trailing sub-packets inside a compound SRTCP message.

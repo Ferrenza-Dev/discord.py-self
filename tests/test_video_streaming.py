@@ -957,6 +957,9 @@ class VideoStreamingTests(unittest.TestCase):
         nack_pkt = enc.encrypt_packet(nack_hdr, nack_body)
         sender.handle_incoming_packet(nack_pkt)
 
+        self.assertEqual(sender.stats['rtcp_packets_seen'], 1)
+        self.assertEqual(sender.stats['rtcp_decrypt_errors'], 0)
+        self.assertEqual(sender.stats['rtcp_last_pt'], 205)
         self.assertEqual(sender.stats['rtcp_nack_received'], 2)
         self.assertEqual(sender.stats['rtx_packets_sent'], 2)
         self.assertEqual(len(sent), 2)
