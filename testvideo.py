@@ -14,6 +14,8 @@ from discord.ext import commands
 
 DEFAULT_STREAM_URL = os.environ.get('STREAM_URL', '').strip()
 DEFAULT_AUDIO_TARGET = os.environ.get('AUDIO_TARGET', 'stream').strip().lower() or 'stream'
+DEFAULT_RTCP_SR = os.environ.get('RTCP_SR', '1').strip().lower() not in ('0', 'false', 'no')
+DEFAULT_STREAM_PREVIEW = os.environ.get('STREAM_PREVIEW', '1').strip().lower() not in ('0', 'false', 'no')
 DEFAULT_USER_AGENT = (
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
     'AppleWebKit/537.36 (KHTML, like Gecko) '
@@ -83,6 +85,8 @@ STREAM_OPTIONS = discord.StreamOptions(
     hardware_acceleration=False,
     include_audio=True,
     keyframe_interval_seconds=1.0,
+    rtcp_sender_reports=DEFAULT_RTCP_SR,
+    stream_preview=DEFAULT_STREAM_PREVIEW,
     user_agent=DEFAULT_USER_AGENT,
     match_source=True,
     live_start_index=-2,
@@ -200,6 +204,8 @@ async def _prepare_stream(target: str, *, audio_target: str = 'stream') -> tuple
             hardware_acceleration=STREAM_OPTIONS.hardware_acceleration,
             include_audio=STREAM_OPTIONS.include_audio,
             keyframe_interval_seconds=STREAM_OPTIONS.keyframe_interval_seconds,
+            rtcp_sender_reports=STREAM_OPTIONS.rtcp_sender_reports,
+            stream_preview=STREAM_OPTIONS.stream_preview,
             user_agent=STREAM_OPTIONS.user_agent,
             match_source=STREAM_OPTIONS.match_source,
             live_start_index=STREAM_OPTIONS.live_start_index,
@@ -220,6 +226,8 @@ async def _prepare_stream(target: str, *, audio_target: str = 'stream') -> tuple
         hardware_acceleration=STREAM_OPTIONS.hardware_acceleration,
         include_audio=True,
         keyframe_interval_seconds=STREAM_OPTIONS.keyframe_interval_seconds,
+        rtcp_sender_reports=STREAM_OPTIONS.rtcp_sender_reports,
+        stream_preview=STREAM_OPTIONS.stream_preview,
         user_agent=str(resolved['user_agent']),
         audio_source=str(resolved['audio_url']) if resolved.get('audio_url') else None,
         match_source=True,

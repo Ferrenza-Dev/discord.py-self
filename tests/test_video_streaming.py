@@ -528,6 +528,7 @@ class VideoStreamingTests(unittest.TestCase):
             sc._streamer = None
             sc._sender = None
             sc._preview_task = None
+            sc._last_preview_upload_mono = None
             sc._video_enabled = False
             sc._audio_target = 'stream'
 
@@ -721,6 +722,7 @@ class VideoStreamingTests(unittest.TestCase):
             sc._streamer = None
             sc._sender = None
             sc._preview_task = None
+            sc._last_preview_upload_mono = None
             sc._video_enabled = False
             sc._audio_target = 'stream'
 
@@ -739,6 +741,8 @@ class VideoStreamingTests(unittest.TestCase):
                 await asyncio.sleep(0.25)
                 self.assertEqual(len(uploaded), 1)
 
+                # Reset cooldown timestamp for this test so the second switch verifies frame gating.
+                sc._last_preview_upload_mono = None
                 # Switching source reuses the same sender and ignores the old streamer's after-callback.
                 await sc.play('https://example.com/2.m3u8', options=StreamOptions(stream_preview=True))
                 self.assertIs(sc._sender, first_sender)

@@ -236,6 +236,7 @@ class StreamClient(StreamProtocol):
         self._streamer: Optional[FFmpegMediaStreamer] = None
         self._sender: Optional[RtpMediaSender] = None
         self._preview_task: Optional[asyncio.Task[None]] = None
+        self._last_preview_upload_mono: Optional[float] = None
         self._video_enabled: bool = False
         self._audio_target: str = 'stream'
 
@@ -475,9 +476,9 @@ class StreamClient(StreamProtocol):
             fps=max(1, int(round(streamer.effective_fps))),
             max_bitrate_bps=opts.max_bitrate_kbps * 1000,
         )
-        await self.loop.run_in_executor(None, streamer.start)
         has_audio = (probe.has_audio or bool(opts.audio_source)) and opts.include_audio
         await self._set_audio_speaking(has_audio, audio_target)
+        await self.loop.run_in_executor(None, streamer.start)
         if opts.stream_preview and opts.codec == 'H264' and self.stream.is_owner():
             self._cancel_preview_task()
             interval_s = max(15.0, float(opts.preview_interval_seconds))
@@ -529,8 +530,15 @@ class StreamClient(StreamProtocol):
                 if not jpeg:
                     await asyncio.sleep(min(5.0, interval_s))
                     continue
+                if self._last_preview_upload_mono is not None:
+                    elapsed = self.loop.time() - self._last_preview_upload_mono
+                    if elapsed < 30.0:
+                        await asyncio.sleep(30.0 - elapsed)
+                        if self._streamer is not streamer or not streamer.is_running() or not self.is_connected():
+                            break
                 try:
                     await self.stream.create_preview(jpeg)
+                    self._last_preview_upload_mono = self.loop.time()
                     _log.debug('Uploaded Go Live stream preview (%d bytes).', len(jpeg))
                 except Exception as exc:
                     status = getattr(exc, 'status', None)
