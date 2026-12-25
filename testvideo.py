@@ -442,6 +442,11 @@ async def _prepare_stream(
         width, height, fps, bitrate, max_bitrate = VIDEO_PRESETS[parsed_args.preset]
     if parsed_args.width is not None and parsed_args.height is not None:
         width, height = parsed_args.width, parsed_args.height
+        if parsed_args.preset is None:
+            if height <= 480:
+                bitrate, max_bitrate = 1000, 1600
+            elif height <= 720:
+                bitrate, max_bitrate = 1800, 3000
     if parsed_args.fps is not None:
         fps = parsed_args.fps
 

@@ -99,6 +99,7 @@ _AUDIO_TCP_RCVBUF = 2 * 1024 * 1024
 _RTCP_SR_INTERVAL_S = 2.0
 _MAX_CATCHUP_S = 0.10
 _AV_START_BARRIER_TIMEOUT_S = 0.50
+_RTX_CACHE_MAX_PACKETS = 512
 _QUEUE_EOF = object()
 _SLATE_CACHE_LOCK = threading.Lock()
 _SLATE_CACHE: Dict[Tuple[Any, ...], List[bytes]] = {}
@@ -703,6 +704,38 @@ class MediaTransportEncryptor:
 
             raise ValueError(f'Unsupported transport encryption mode: {mode!r}')
 
+    def decrypt_packet(self, header: bytes, payload: bytes) -> bytes:
+        """Decrypt an incoming RTP/RTCP packet body produced with this transport mode."""
+        with self._lock:
+            mode = self.mode
+            if mode == 'aead_xchacha20_poly1305_rtpsize':
+                if len(payload) < 20:
+                    raise ValueError('Encrypted packet too short')
+                nonce = payload[-4:] + b'\x00' * 20
+                assert self._aead is not None
+                return self._aead.decrypt(payload[:-4], header, nonce)
+
+            if mode == 'xsalsa20_poly1305_lite':
+                if len(payload) < 20:
+                    raise ValueError('Encrypted packet too short')
+                nonce = payload[-4:] + b'\x00' * 20
+                assert self._box is not None
+                return self._box.decrypt(payload[:-4], nonce)
+
+            if mode == 'xsalsa20_poly1305_suffix':
+                if len(payload) < 40:
+                    raise ValueError('Encrypted packet too short')
+                nonce = payload[-24:]
+                assert self._box is not None
+                return self._box.decrypt(payload[:-24], nonce)
+
+            if mode == 'xsalsa20_poly1305':
+                nonce = header[:12].ljust(24, b'\x00')
+                assert self._box is not None
+                return self._box.decrypt(payload, nonce)
+
+            raise ValueError(f'Unsupported transport encryption mode: {mode!r}')
+
 
 class RtpMediaSender:
     """Handles RTP/RTCP framing, DAVE E2EE media encryption, and UDP sending for video and audio."""
@@ -733,8 +766,12 @@ class RtpMediaSender:
         self.video_seq = 0
         self.video_timestamp = 0
         self.vp8_picture_id = 0
+        self.rtx_seq = 0
         self.audio_seq = 0
         self.audio_timestamp = 0
+        self._rtx_lock = threading.Lock()
+        self._rtx_cache: Dict[int, Tuple[int, bool, bool, bytes]] = {}
+        self._rtx_order: deque[int] = deque()
 
         self._video_packets_total = 0
         self._video_bytes_total = 0
@@ -759,6 +796,9 @@ class RtpMediaSender:
             'audio_packets_sent': 0,
             'rtcp_video_sr_sent': 0,
             'rtcp_audio_sr_sent': 0,
+            'rtcp_nack_received': 0,
+            'rtcp_pli_received': 0,
+            'rtx_packets_sent': 0,
             'dave_encrypted_video_frames': 0,
             'dave_encrypted_audio_frames': 0,
             'dave_skipped_errors': 0,
@@ -813,6 +853,123 @@ class RtpMediaSender:
         if active in VIDEO_CODEC_PROFILES:
             return VIDEO_CODEC_PROFILES[active][0]
         return VIDEO_CODEC_PROFILES[self.codec][0]
+
+    def _video_rtx_payload_type(self) -> int:
+        active = (getattr(self.connection, 'video_codec', None) or self.codec).upper()
+        if active in VIDEO_CODEC_PROFILES:
+            return VIDEO_CODEC_PROFILES[active][1]
+        return VIDEO_CODEC_PROFILES[self.codec][1]
+
+    def _rtx_ssrc(self) -> int:
+        getter = getattr(self.connection, 'get_rtx_ssrc', None)
+        if getter is not None:
+            return getter()
+        return self.connection.ssrc + 2
+
+    def _cache_rtx_packet(self, seq: int, ts: int, is_last: bool, use_ext: bool, payload: bytes) -> None:
+        with self._rtx_lock:
+            self._rtx_cache[seq] = (ts, is_last, use_ext, payload)
+            self._rtx_order.append(seq)
+            while len(self._rtx_order) > _RTX_CACHE_MAX_PACKETS:
+                old_seq = self._rtx_order.popleft()
+                if old_seq != seq:
+                    self._rtx_cache.pop(old_seq, None)
+
+    def _retransmit_video_packet(self, encryptor: MediaTransportEncryptor, orig_seq: int) -> bool:
+        with self._rtx_lock:
+            entry = self._rtx_cache.get(orig_seq)
+            if entry is None:
+                return False
+            orig_ts, is_last, use_ext, rtp_payload = entry
+            self.rtx_seq = (self.rtx_seq + 1) & 0xFFFF
+            rtx_seq = self.rtx_seq
+
+        rtx_ssrc = self._rtx_ssrc()
+        rtx_pt = self._video_rtx_payload_type()
+        byte0 = 0x90 if use_ext else 0x80
+        byte1 = rtx_pt | (0x80 if is_last else 0x00)
+        rtp_header = struct.pack('>BBHII', byte0, byte1, rtx_seq, orig_ts & 0xFFFFFFFF, rtx_ssrc)
+        osn_payload = struct.pack('>H', orig_seq & 0xFFFF) + rtp_payload
+        if use_ext:
+            aad = rtp_header + _VIDEO_EXTENSION_PREAMBLE
+            plaintext = _VIDEO_EXTENSION_PAYLOAD + osn_payload
+        else:
+            aad = rtp_header
+            plaintext = osn_payload
+        try:
+            wire_packet = encryptor.encrypt_packet(aad, plaintext)
+        except Exception as exc:
+            _log.debug('Failed to encrypt RTX packet for seq %s: %s', orig_seq, exc)
+            return False
+        if self._send_raw(wire_packet):
+            with self._lock:
+                self.stats['rtx_packets_sent'] += 1
+            return True
+        return False
+
+    def _process_rtcp_feedback(self, encryptor: MediaTransportEncryptor, pt: int, fmt: int, body: bytes) -> None:
+        if len(body) < 4:
+            return
+        media_ssrc = struct.unpack_from('>I', body, 0)[0]
+        if pt == 206 and fmt in (1, 4):
+            if media_ssrc == self._video_ssrc():
+                with self._lock:
+                    self.stats['rtcp_pli_received'] += 1
+            return
+        if pt != 205 or fmt != 1 or media_ssrc != self._video_ssrc():
+            return
+        # Generic NACK (RFC 4585): 4-byte media SSRC followed by (PID, BLP) 4-byte entries.
+        missing: List[int] = []
+        for off in range(4, len(body) - 3, 4):
+            pid, blp = struct.unpack_from('>HH', body, off)
+            missing.append(pid)
+            for bit in range(16):
+                if (blp >> bit) & 1:
+                    missing.append((pid + 1 + bit) & 0xFFFF)
+        if not missing:
+            return
+        with self._lock:
+            self.stats['rtcp_nack_received'] += len(missing)
+        for seq in missing:
+            self._retransmit_video_packet(encryptor, seq)
+
+    def handle_incoming_packet(self, data: bytes) -> None:
+        """Process incoming SRTCP feedback packets (Generic NACK -> RFC 4588 RTX)."""
+        if len(data) < 12 or (data[0] >> 6) != 2:
+            return
+        pt = data[1]
+        if pt not in (200, 201, 205, 206):
+            return
+        encryptor = self._get_encryptor()
+        if encryptor is None:
+            return
+        header = data[:8]
+        try:
+            body = encryptor.decrypt_packet(header, data[8:])
+        except Exception:
+            return
+
+        # Parse the first RTCP sub-packet and any trailing sub-packets inside a compound SRTCP message.
+        first_fmt = header[0] & 0x1F
+        first_words = struct.unpack_from('>H', header, 2)[0]
+        first_body_len = (first_words + 1) * 4 - 8
+        if first_body_len < 0 or first_body_len > len(body):
+            self._process_rtcp_feedback(encryptor, pt, first_fmt, body)
+            return
+        self._process_rtcp_feedback(encryptor, pt, first_fmt, body[:first_body_len])
+        offset = first_body_len
+        while offset + 8 <= len(body):
+            if (body[offset] >> 6) != 2:
+                break
+            sub_fmt = body[offset] & 0x1F
+            sub_pt = body[offset + 1]
+            sub_words = struct.unpack_from('>H', body, offset + 2)[0]
+            sub_total = (sub_words + 1) * 4
+            if sub_total < 8 or offset + sub_total > len(body):
+                break
+            sub_body = body[offset + 8 : offset + sub_total]
+            self._process_rtcp_feedback(encryptor, sub_pt, sub_fmt, sub_body)
+            offset += sub_total
 
     def _dave_video_codec(self) -> Any:
         if not has_dave:
@@ -1030,6 +1187,7 @@ class RtpMediaSender:
             if self._send_raw(wire_packet):
                 packets_sent += 1
                 bytes_sent += len(wire_packet)
+                self._cache_rtx_packet(self.video_seq, frame_ts, is_last, use_ext, rtp_payload)
 
         self._video_packets_total += packets_sent
         self._video_bytes_total = (self._video_bytes_total + bytes_sent) & 0xFFFFFFFF

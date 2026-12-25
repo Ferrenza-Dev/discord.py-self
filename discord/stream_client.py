@@ -239,6 +239,7 @@ class StreamClient(StreamProtocol):
         self._sender: Optional[RtpMediaSender] = None
         self._preview_task: Optional[asyncio.Task[None]] = None
         self._last_preview_upload_mono: Optional[float] = None
+        self._rtcp_listener: Optional[Callable[[bytes], None]] = None
         self._video_enabled: bool = False
         self._audio_target: str = 'stream'
 
@@ -325,6 +326,7 @@ class StreamClient(StreamProtocol):
 
     async def on_stream_delete(self, stream: Stream, reason: StreamDeleteReason, /) -> None:
         _log.info('Stream %s deleted by server (reason=%s).', stream.key, reason)
+        self._detach_rtcp_listener()
         self.stop()
         if self._connection.state is not ConnectionFlowState.disconnected:
             await self._connection.soft_disconnect(with_state=ConnectionFlowState.disconnected)
@@ -341,6 +343,7 @@ class StreamClient(StreamProtocol):
         )
 
     async def disconnect(self, *, force: bool = False) -> None:
+        self._detach_rtcp_listener()
         self.stop()
         await self._connection.disconnect(force=force, cleanup=True, wait=False)
         self.cleanup()
@@ -387,6 +390,31 @@ class StreamClient(StreamProtocol):
         self._video_enabled = True
         await self._connection.ws.video_state(video_ssrc=v_ssrc, rtx_ssrc=r_ssrc, streams=[stream_desc])
 
+    def _attach_rtcp_listener(self, sender: RtpMediaSender) -> None:
+        listener = sender.handle_incoming_packet
+        if self._rtcp_listener is listener:
+            return
+        self._detach_rtcp_listener()
+        adder = getattr(self._connection, 'add_socket_listener', None)
+        if adder is not None:
+            try:
+                adder(listener)
+                self._rtcp_listener = listener
+            except Exception as exc:
+                _log.debug('Failed to register RTCP feedback listener: %s', exc)
+
+    def _detach_rtcp_listener(self) -> None:
+        listener = self._rtcp_listener
+        self._rtcp_listener = None
+        if listener is None:
+            return
+        remover = getattr(self._connection, 'remove_socket_listener', None)
+        if remover is not None:
+            try:
+                remover(listener)
+            except Exception:
+                pass
+
     def _prepare_sender(
         self,
         opts: StreamOptions,
@@ -424,6 +452,7 @@ class StreamClient(StreamProtocol):
             # Require a fresh keyframe on the new source before forwarding frames.
             sender._awaiting_keyframe = True
         self._audio_target = audio_target
+        self._attach_rtcp_listener(sender)
         return sender
 
     def _resolve_audio_route(self, audio_target: str) -> Tuple[Any, int]:

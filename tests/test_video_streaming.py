@@ -531,6 +531,7 @@ class VideoStreamingTests(unittest.TestCase):
             sc._sender = None
             sc._preview_task = None
             sc._last_preview_upload_mono = None
+            sc._rtcp_listener = None
             sc._video_enabled = False
             sc._audio_target = 'stream'
 
@@ -725,6 +726,7 @@ class VideoStreamingTests(unittest.TestCase):
             sc._sender = None
             sc._preview_task = None
             sc._last_preview_upload_mono = None
+            sc._rtcp_listener = None
             sc._video_enabled = False
             sc._audio_target = 'stream'
 
@@ -822,6 +824,7 @@ class VideoStreamingTests(unittest.TestCase):
             sc._sender = None
             sc._preview_task = None
             sc._last_preview_upload_mono = None
+            sc._rtcp_listener = None
             sc._video_enabled = False
             sc._audio_target = 'stream'
 
@@ -917,6 +920,57 @@ class VideoStreamingTests(unittest.TestCase):
         hls = FFmpegMediaStreamer('https://example.com/live.m3u8', sender, opts)
         hls_cmd = hls._build_common_input_args(is_network=True)
         self.assertNotIn('-ss', hls_cmd)
+
+    def test_rtcp_nack_triggers_rfc4588_rtx_retransmission(self) -> None:
+        key = list(range(32))
+        enc = MediaTransportEncryptor(key, 'aead_xchacha20_poly1305_rtpsize')
+        sent: list[bytes] = []
+
+        class _Conn:
+            ssrc = 1000
+            video_codec = 'H264'
+            dave_protocol_version = 0
+            dave_session = None
+            can_encrypt = False
+
+            def get_video_ssrc(self) -> int:
+                return 1001
+
+            def get_rtx_ssrc(self) -> int:
+                return 1002
+
+            def get_transport_encryptor(self) -> MediaTransportEncryptor:
+                return enc
+
+            def send_packet(self, pkt: bytes) -> None:
+                sent.append(pkt)
+
+        sender = RtpMediaSender(_Conn(), codec='H264', fps=25, rtcp_sender_reports=False)
+        idr = b'\x00\x00\x00\x01\x65' + bytes(range(256)) * 6
+        count = sender.send_video_frame(idr, 0.04, rtp_timestamp=3600, media_time_s=0.04)
+        self.assertGreaterEqual(count, 2)
+        sent.clear()
+
+        # Build an encrypted RTCP Generic NACK (PT=205, FMT=1) requesting seq 1 and seq 2 (PID=1, BLP=0x0001).
+        nack_hdr = struct.pack('>BBHI', 0x81, 205, 3, 9999)
+        nack_body = struct.pack('>IHH', 1001, 1, 0x0001)
+        nack_pkt = enc.encrypt_packet(nack_hdr, nack_body)
+        sender.handle_incoming_packet(nack_pkt)
+
+        self.assertEqual(sender.stats['rtcp_nack_received'], 2)
+        self.assertEqual(sender.stats['rtx_packets_sent'], 2)
+        self.assertEqual(len(sent), 2)
+
+        # Verify RTX header uses rtx_ssrc=1002, rtx_pt=102, and carries the 2-byte OSN prefix inside the payload.
+        for expected_osn, wire in zip((1, 2), sent):
+            rtx_hdr = wire[:16]
+            _, b1, _, ts, ssrc = struct.unpack('>BBHII', rtx_hdr[:12])
+            self.assertEqual(b1 & 0x7F, 102)
+            self.assertEqual(ts, 3600)
+            self.assertEqual(ssrc, 1002)
+            plaintext = enc.decrypt_packet(rtx_hdr, wire[16:])
+            osn = struct.unpack_from('>H', plaintext, 4)[0]
+            self.assertEqual(osn, expected_osn)
 
 
 if __name__ == '__main__':
