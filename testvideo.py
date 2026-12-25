@@ -1,6 +1,5 @@
 import asyncio
 import json
-import logging
 import os
 import re
 import shlex
@@ -70,15 +69,6 @@ class LiveCommandArgs:
     aspect_ratio: str | None = None
     preset: str | None = None
     has_flags: bool = False
-
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s %(levelname)-8s %(name)s %(message)s',
-    datefmt='%Y-%m-%d %H:%M:%S',
-)
-logging.getLogger('discord.voice_state').setLevel(logging.DEBUG)
-logging.getLogger('discord.stream_client').setLevel(logging.DEBUG)
-logging.getLogger('discord.video_player').setLevel(logging.DEBUG)
 
 
 def _load_env_file(path: str = '.env') -> None:
@@ -683,7 +673,7 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
         elif parsed_args.subtitle:
             new_sub_path = await _fetch_subtitle(ctx, parsed_args.subtitle)
             active_sub_path = new_sub_path
-        video_url, label, opts, via_ytdlp, resolved_meta = await _prepare_stream(
+        video_url, label, opts, _, resolved_meta = await _prepare_stream(
             resolved_target,
             parsed_args=parsed_args,
             subtitle_path=active_sub_path,
@@ -733,7 +723,6 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
         audio_state = (
             f'{audio_target} (split)' if opts.audio_source else (audio_target if has_audio else 'no audio track')
         )
-        mode_label = 'yt-dlp' if via_ytdlp else 'direct'
         if probe.has_video:
             eff_w = getattr(stream_client._streamer, 'effective_width', probe.width or '?')
             eff_h = getattr(stream_client._streamer, 'effective_height', probe.height or '?')
@@ -754,7 +743,7 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
         seek_label = f' | At: `{int(resume_seconds // 60):02d}:{int(resume_seconds % 60):02d}`' if resume_seconds else ''
         await status_msg.edit(
             content=(
-                f'Live streaming **{label}** (`{mode_label}`)\n'
+                f'Live streaming **{label}**\n'
                 f'Source: `{source_label}` | '
                 f'FPS: `{fps_label}`{ar_label}{sub_label}{seek_label} | Audio: `{audio_state}` | Codec: `{opts.codec}` | '
                 f'DAVE ready: `{stream_client.dave_ready}`'
@@ -794,7 +783,7 @@ async def cmd_cam(ctx: commands.Context, *, target: str = '') -> None:
     temp_sub_path: str | None = None
     try:
         temp_sub_path = await _fetch_subtitle(ctx, parsed_args.subtitle)
-        video_url, label, opts, via_ytdlp, _ = await _prepare_stream(
+        video_url, label, opts, _, _ = await _prepare_stream(
             resolved_target,
             parsed_args=parsed_args,
             subtitle_path=temp_sub_path,
@@ -802,11 +791,10 @@ async def cmd_cam(ctx: commands.Context, *, target: str = '') -> None:
         probe = await vc.play_video(video_url, options=opts, after=lambda _err: _cleanup_temp_file(temp_sub_path))
         has_audio = probe.has_audio or bool(opts.audio_source)
         audio_state = 'enabled (split)' if opts.audio_source else ('enabled' if has_audio else 'no audio track')
-        mode_label = 'yt-dlp' if via_ytdlp else 'direct'
         fps_label = f'{probe.fps:.2f}'.rstrip('0').rstrip('.') if probe.fps else str(opts.fps)
         await status_msg.edit(
             content=(
-                f'Camera streaming **{label}** (`{mode_label}`)\n'
+                f'Camera streaming **{label}**\n'
                 f'Source: `{probe.video_codec or "?"} {probe.width or "?"}x{probe.height or "?"}` | '
                 f'FPS: `{fps_label}` | Audio: `{audio_state}` | Codec: `{opts.codec}`'
             )
@@ -865,4 +853,4 @@ async def cmd_leave(ctx: commands.Context) -> None:
     await ctx.send('Disconnected.')
 
 
-bot.run(TOKEN, log_handler=None)
+bot.run(TOKEN)
