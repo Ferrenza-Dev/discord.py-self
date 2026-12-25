@@ -1028,118 +1028,148 @@ async def cmd_join(ctx: commands.Context) -> None:
 
 
 async def _recover_voice_state(guild: discord.Guild, pin: dict[str, object], *, was_disconnect: bool) -> None:
+    from discord.voice_state import ConnectionFlowState
+
     delay = 1.5 if was_disconnect else 1.0
     await asyncio.sleep(delay)
-    if pinned_voice.get(guild.id) is not pin:
-        return
     target_id = pin.get('channel_id')
     if not isinstance(target_id, int):
+        pin['recovering'] = False
         return
-    target_channel = guild.get_channel(target_id)
-    if not isinstance(target_channel, (discord.VoiceChannel, discord.StageChannel)):
-        return
-
     owner_id = pin.get('owner_id') if isinstance(pin.get('owner_id'), int) else None
     try:
-        vc = guild.voice_client
-        if vc is None:
-            vc = await target_channel.connect(cls=discord.VideoVoiceClient, self_deaf=True)
-        elif not isinstance(vc, discord.VideoVoiceClient) or not vc.is_connected():
+        for attempt in range(1, 4):
+            if pinned_voice.get(guild.id) is not pin:
+                return
+            target_channel = guild.get_channel(target_id)
+            if not isinstance(target_channel, (discord.VoiceChannel, discord.StageChannel)):
+                return
             try:
-                await asyncio.wait_for(vc.disconnect(force=True), timeout=4.0)
-            except Exception:
-                pass
-            vc = await target_channel.connect(cls=discord.VideoVoiceClient, self_deaf=True)
-        elif vc.channel.id != target_channel.id:
-            await vc.move_to(target_channel)
-            await asyncio.sleep(0.8)
+                old_sc = active_streams.pop(guild.id, None)
+                if old_sc is not None:
+                    if old_sc.is_connected():
+                        try:
+                            await asyncio.wait_for(old_sc.disconnect(force=True), timeout=4.0)
+                        except Exception:
+                            pass
+                        await asyncio.sleep(0.8)
+                    else:
+                        old_sc._detach_rtcp_listener()
+                        await bot.loop.run_in_executor(None, old_sc.stop)
+                        try:
+                            await asyncio.wait_for(
+                                old_sc._connection.soft_disconnect(with_state=ConnectionFlowState.disconnected),
+                                timeout=4.0,
+                            )
+                        except Exception:
+                            pass
+                        old_sc.cleanup()
 
-        if isinstance(target_channel, discord.StageChannel) and guild.me:
-            try:
-                await guild.me.edit(suppress=False)
-            except Exception:
-                pass
+                vc = guild.voice_client
+                if vc is None:
+                    vc = await target_channel.connect(cls=discord.VideoVoiceClient, self_deaf=True)
+                elif not isinstance(vc, discord.VideoVoiceClient) or not vc.is_connected():
+                    try:
+                        await asyncio.wait_for(vc.disconnect(force=True), timeout=4.0)
+                    except Exception:
+                        pass
+                    vc = await target_channel.connect(cls=discord.VideoVoiceClient, self_deaf=True)
+                elif vc.channel.id != target_channel.id:
+                    await vc.move_to(target_channel)
+                    await asyncio.sleep(0.8)
 
-        if pinned_voice.get(guild.id) is not pin or not pin.get('resume_live'):
-            return
+                if isinstance(target_channel, discord.StageChannel) and guild.me:
+                    try:
+                        await guild.me.edit(suppress=False)
+                    except Exception:
+                        pass
 
-        old_sc = active_streams.pop(guild.id, None)
-        if old_sc is not None:
-            try:
-                await asyncio.wait_for(old_sc.disconnect(force=True), timeout=4.0)
-            except Exception:
-                pass
+                if pinned_voice.get(guild.id) is not pin or not pin.get('resume_live'):
+                    return
 
-        stream_client = await _ensure_stream_client(guild.id, vc)
-        audio_target = str(pin.get('audio_target') or STREAM_OPTIONS.audio_target)
-        slate_opts = _make_slate_options(audio_target)
-        sess = active_sessions.get(guild.id)
-        if pin.get('was_standby') or sess is None:
-            await stream_client.play_slate(
-                'No Live',
-                subtitle='Waiting for source',
-                spinner=False,
-                fps=DEFAULT_SLATE_FPS,
-                watermark=ENGINE_WATERMARK,
-                options=slate_opts,
-            )
-            await _send_webhook_notice(
-                owner_id,
-                title='Auto-Recovered',
-                description=f'Returned to **{target_channel.name}** and restored **No Live** standby.',
-                color=EMBED_COLOR_LIST,
-                footer=DEFAULT_FOOTER,
-            )
-            return
+                stream_client = await _ensure_stream_client(guild.id, vc)
+                audio_target = str(pin.get('audio_target') or STREAM_OPTIONS.audio_target)
+                slate_opts = _make_slate_options(audio_target)
+                sess = active_sessions.get(guild.id)
+                if pin.get('was_standby') or sess is None:
+                    await stream_client.play_slate(
+                        'No Live',
+                        subtitle='Waiting for source',
+                        spinner=False,
+                        fps=DEFAULT_SLATE_FPS,
+                        watermark=ENGINE_WATERMARK,
+                        options=slate_opts,
+                    )
+                    await _send_webhook_notice(
+                        owner_id,
+                        title='Auto-Recovered',
+                        description=f'Returned to **{target_channel.name}** and restored **No Live** standby.',
+                        color=EMBED_COLOR_LIST,
+                        footer=DEFAULT_FOOTER,
+                    )
+                    return
 
-        prev_args = sess.get('args')
-        if not isinstance(prev_args, LiveCommandArgs):
-            return
-        sub_path = sess.get('sub_path') if isinstance(sess.get('sub_path'), str) else None
-        cached_resolved = sess.get('resolved') if isinstance(sess.get('resolved'), dict) else None
-        is_playlist = bool(re.search(r'\.(?:m3u8?|mpd)(?:$|[?#])', prev_args.target, re.IGNORECASE))
-        is_live_src = (
-            bool(sess.get('is_live'))
-            or is_playlist
-            or (_resolve_tv_channel(prev_args.target) is not None)
-        )
-        resume_seconds: float | None = None
-        if not is_live_src:
-            base_off = float(sess.get('offset_s', 0.0))  # type: ignore[arg-type]
-            started = float(sess.get('started_mono', time.monotonic()))  # type: ignore[arg-type]
-            resume_seconds = max(0.0, base_off + (time.monotonic() - started))
+                prev_args = sess.get('args')
+                if not isinstance(prev_args, LiveCommandArgs):
+                    return
+                sub_path = sess.get('sub_path') if isinstance(sess.get('sub_path'), str) else None
+                cached_resolved = sess.get('resolved') if isinstance(sess.get('resolved'), dict) else None
+                is_playlist = bool(re.search(r'\.(?:m3u8?|mpd)(?:$|[?#])', prev_args.target, re.IGNORECASE))
+                is_live_src = (
+                    bool(sess.get('is_live'))
+                    or is_playlist
+                    or (_resolve_tv_channel(prev_args.target) is not None)
+                )
+                resume_seconds: float | None = None
+                if not is_live_src:
+                    base_off = float(sess.get('offset_s', 0.0))  # type: ignore[arg-type]
+                    started = float(sess.get('started_mono', time.monotonic()))  # type: ignore[arg-type]
+                    resume_seconds = max(0.0, base_off + (time.monotonic() - started))
 
-        await stream_client.play_slate(
-            'Loading...',
-            spinner=True,
-            fps=DEFAULT_SLATE_FPS,
-            watermark=ENGINE_WATERMARK,
-            options=slate_opts,
-        )
-        video_url, label, opts, _, resolved_meta = await _prepare_stream(
-            prev_args.target,
-            parsed_args=prev_args,
-            subtitle_path=sub_path,
-            start_time_seconds=resume_seconds,
-            cached_resolved=cached_resolved,
-        )
-        if pinned_voice.get(guild.id) is not pin or not stream_client.is_connected():
-            return
-        await stream_client.play(video_url, options=opts, seamless=stream_client.is_playing())
-        sess['offset_s'] = resume_seconds or 0.0
-        sess['started_mono'] = time.monotonic()
-        if _resolve_tv_channel(prev_args.target) is None and resolved_meta is not None:
-            sess['resolved'] = resolved_meta
-        await _send_webhook_notice(
-            owner_id,
-            title='Auto-Recovered',
-            description=f'Returned to **{target_channel.name}** and resumed **{label}**.',
-            color=EMBED_COLOR_OK,
-            footer=DEFAULT_FOOTER,
-            thumbnail_url=_get_tv_logo(prev_args.target),
-        )
-    except Exception as exc:
-        print(f'[GUARD] Auto-recovery failed: {type(exc).__name__}')
+                await stream_client.play_slate(
+                    'Loading...',
+                    spinner=True,
+                    fps=DEFAULT_SLATE_FPS,
+                    watermark=ENGINE_WATERMARK,
+                    options=slate_opts,
+                )
+                video_url, label, opts, _, resolved_meta = await _prepare_stream(
+                    prev_args.target,
+                    parsed_args=prev_args,
+                    subtitle_path=sub_path,
+                    start_time_seconds=resume_seconds,
+                    cached_resolved=cached_resolved,
+                )
+                if pinned_voice.get(guild.id) is not pin or not stream_client.is_connected():
+                    return
+                await stream_client.play(video_url, options=opts, seamless=stream_client.is_playing())
+                sess['offset_s'] = resume_seconds or 0.0
+                sess['started_mono'] = time.monotonic()
+                if _resolve_tv_channel(prev_args.target) is None and resolved_meta is not None:
+                    sess['resolved'] = resolved_meta
+                await _send_webhook_notice(
+                    owner_id,
+                    title='Auto-Recovered',
+                    description=f'Returned to **{target_channel.name}** and resumed **{label}**.',
+                    color=EMBED_COLOR_OK,
+                    footer=DEFAULT_FOOTER,
+                    thumbnail_url=_get_tv_logo(prev_args.target),
+                )
+                return
+            except Exception as exc:
+                print(f'[GUARD] Auto-recovery failed (attempt {attempt}/3): {type(exc).__name__}: {exc}')
+                stale_sc = active_streams.pop(guild.id, None)
+                if stale_sc is not None:
+                    try:
+                        await asyncio.wait_for(
+                            stale_sc._connection.soft_disconnect(with_state=ConnectionFlowState.disconnected),
+                            timeout=3.0,
+                        )
+                    except Exception:
+                        pass
+                    stale_sc.cleanup()
+                if attempt < 3:
+                    await asyncio.sleep(1.5 * attempt)
     finally:
         pin['recovering'] = False
 
