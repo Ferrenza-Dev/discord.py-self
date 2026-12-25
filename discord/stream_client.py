@@ -409,23 +409,18 @@ class StreamClient(StreamProtocol):
         )
         self._sender = sender
 
-        await self.set_video_attributes(
-            True,
-            width=opts.width,
-            height=opts.height,
-            fps=opts.fps,
-            max_bitrate_bps=opts.max_bitrate_kbps * 1000,
-        )
-
-        def _wrapped_after(error: Optional[Exception]) -> None:
-            if self.loop.is_running() and not self.loop.is_closed():
-                asyncio.run_coroutine_threadsafe(self._clear_media_state(), self.loop)
-            if after is not None:
-                after(error)
-
         streamer = FFmpegMediaStreamer(source, sender, opts, after=_wrapped_after)
         self._streamer = streamer
-        probe = await self.loop.run_in_executor(None, streamer.start)
+        probe = await self.loop.run_in_executor(None, streamer.probe)
+        sender.fps = max(1, int(round(streamer.effective_fps)))
+        await self.set_video_attributes(
+            True,
+            width=streamer.effective_width,
+            height=streamer.effective_height,
+            fps=max(1, int(round(streamer.effective_fps))),
+            max_bitrate_bps=opts.max_bitrate_kbps * 1000,
+        )
+        await self.loop.run_in_executor(None, streamer.start)
         if (probe.has_audio or bool(opts.audio_source)) and opts.include_audio:
             await self.set_speaking(True, soundshare=True)
         return probe
@@ -604,7 +599,6 @@ class VideoVoiceClient(VoiceClient):
             ssrc=v_ssrc,
             rtx_ssrc=r_ssrc,
         )
-        await self.ws.video_state(video_ssrc=v_ssrc, rtx_ssrc=r_ssrc, streams=[stream_desc])
         self._video_enabled = True
 
         sender = RtpMediaSender(
@@ -625,7 +619,15 @@ class VideoVoiceClient(VoiceClient):
 
         streamer = FFmpegMediaStreamer(source, sender, opts, after=_wrapped_after)
         self._video_streamer = streamer
-        probe = await self.loop.run_in_executor(None, streamer.start)
+        probe = await self.loop.run_in_executor(None, streamer.probe)
+        sender.fps = max(1, int(round(streamer.effective_fps)))
+        stream_desc.max_framerate = max(1, int(round(streamer.effective_fps)))
+        stream_desc.max_resolution = VoiceStreamResolution.fixed(
+            width=streamer.effective_width,
+            height=streamer.effective_height,
+        )
+        await self.ws.video_state(video_ssrc=v_ssrc, rtx_ssrc=r_ssrc, streams=[stream_desc])
+        await self.loop.run_in_executor(None, streamer.start)
         if (probe.has_audio or bool(opts.audio_source)) and opts.include_audio:
             await self.update_speaking_state(SpeakingFlags(voice=True))
         return probe

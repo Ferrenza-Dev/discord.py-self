@@ -24,11 +24,14 @@ DEALINGS IN THE SOFTWARE.
 
 from __future__ import annotations
 
+import ctypes
 import json
 import logging
 import re
+import socket
 import struct
 import subprocess
+import sys
 import threading
 import time
 from collections import deque
@@ -156,6 +159,39 @@ def _ensure_opus_loaded() -> bool:
     return False
 
 
+_timer_lock = threading.Lock()
+_timer_refcount = 0
+
+
+def _acquire_high_res_timer() -> None:
+    """Request 1ms timer resolution on Windows while media streaming threads run."""
+    global _timer_refcount
+    if sys.platform != 'win32':
+        return
+    with _timer_lock:
+        if _timer_refcount == 0:
+            try:
+                ctypes.windll.winmm.timeBeginPeriod(1)  # type: ignore[attr-defined]
+            except Exception:
+                return
+        _timer_refcount += 1
+
+
+def _release_high_res_timer() -> None:
+    global _timer_refcount
+    if sys.platform != 'win32':
+        return
+    with _timer_lock:
+        if _timer_refcount <= 0:
+            return
+        _timer_refcount -= 1
+        if _timer_refcount == 0:
+            try:
+                ctypes.windll.winmm.timeEndPeriod(1)  # type: ignore[attr-defined]
+            except Exception:
+                pass
+
+
 def _is_network_source(source: str) -> bool:
     lower = source.lower()
     return lower.startswith(_NETWORK_PREFIXES)
@@ -204,6 +240,9 @@ class StreamOptions:
     mtu: int = _DEFAULT_MTU
     user_agent: Optional[str] = None
     audio_source: Optional[str] = None
+    match_source: bool = False
+    live_start_index: Optional[int] = -1
+    single_process_av: bool = True
 
     def __post_init__(self) -> None:
         self.codec = normalize_video_codec(self.codec)
@@ -241,7 +280,13 @@ def probe_media(
     user_agent: Optional[str] = None,
 ) -> MediaProbeInfo:
     """Inspect a file path or URL using ``ffprobe``."""
-    cmd = [ffprobe_executable, '-v', 'error', '-show_entries', 'stream=codec_type,codec_name,width,height,r_frame_rate']
+    cmd = [
+        ffprobe_executable,
+        '-v',
+        'error',
+        '-show_entries',
+        'stream=codec_type,codec_name,width,height,r_frame_rate,avg_frame_rate',
+    ]
     if _is_network_source(source):
         cmd.extend(['-rw_timeout', str(int(timeout * 1_000_000))])
         if user_agent:
@@ -275,7 +320,14 @@ def probe_media(
             info.video_codec = stream.get('codec_name')
             info.width = stream.get('width')
             info.height = stream.get('height')
-            info.fps = _parse_fps(stream.get('r_frame_rate'))
+            avg_fps = _parse_fps(stream.get('avg_frame_rate'))
+            raw_fps = _parse_fps(stream.get('r_frame_rate'))
+            if avg_fps is not None and 1.0 <= avg_fps <= 120.0:
+                info.fps = avg_fps
+            elif raw_fps is not None and 1.0 <= raw_fps <= 120.0:
+                info.fps = raw_fps
+            else:
+                info.fps = avg_fps or raw_fps
         elif codec_type == 'audio' and not info.has_audio:
             info.has_audio = True
             info.audio_codec = stream.get('codec_name')
@@ -820,13 +872,20 @@ class FFmpegMediaStreamer:
         self._proc_lock = threading.Lock()
         self._video_proc: Optional[subprocess.Popen[bytes]] = None
         self._audio_proc: Optional[subprocess.Popen[bytes]] = None
+        self._audio_listen_sock: Optional[socket.socket] = None
+        self._audio_conn: Optional[socket.socket] = None
         self._video_thread: Optional[threading.Thread] = None
         self._audio_thread: Optional[threading.Thread] = None
         self._stderr_tail: deque[str] = deque(maxlen=25)
         self._error: Optional[Exception] = None
         self._finished = False
         self._after_called = False
+        self._timer_acquired = False
         self.probe_info: Optional[MediaProbeInfo] = None
+        self.effective_width: int = self.options.width
+        self.effective_height: int = self.options.height
+        self.effective_fps: float = float(self.options.fps)
+        self._preserve_native_fps: bool = False
 
     def is_running(self) -> bool:
         return not self._finished and self._video_thread is not None and self._video_thread.is_alive()
@@ -840,6 +899,52 @@ class FFmpegMediaStreamer:
     def resume(self) -> None:
         self._pause_event.set()
 
+    def _apply_probe(self, info: MediaProbeInfo) -> None:
+        opts = self.options
+        self.probe_info = info
+        self._preserve_native_fps = False
+
+        if not opts.match_source:
+            self.effective_width = opts.width
+            self.effective_height = opts.height
+            self.effective_fps = float(opts.fps)
+            return
+
+        if info.width and info.height and info.width > 0 and info.height > 0:
+            if info.width <= opts.width and info.height <= opts.height:
+                self.effective_width = info.width - (info.width % 2)
+                self.effective_height = info.height - (info.height % 2)
+            else:
+                ratio = min(opts.width / info.width, opts.height / info.height)
+                scaled_w = max(2, int(round(info.width * ratio)))
+                scaled_h = max(2, int(round(info.height * ratio)))
+                self.effective_width = scaled_w - (scaled_w % 2)
+                self.effective_height = scaled_h - (scaled_h % 2)
+        else:
+            self.effective_width = opts.width
+            self.effective_height = opts.height
+
+        if info.fps and 1.0 <= info.fps <= 120.0:
+            if info.fps <= opts.fps + 0.05:
+                self.effective_fps = info.fps
+                self._preserve_native_fps = True
+            else:
+                self.effective_fps = float(opts.fps)
+        else:
+            self.effective_fps = float(opts.fps)
+
+    def probe(self) -> MediaProbeInfo:
+        """Probe the input source once and compute effective resolution and FPS."""
+        if self.probe_info is not None:
+            return self.probe_info
+        info = probe_media(
+            self.source,
+            ffprobe_executable=self.options.ffprobe_executable,
+            user_agent=self.options.user_agent,
+        )
+        self._apply_probe(info)
+        return info
+
     def _build_common_input_args(self, is_network: bool, *, source: Optional[str] = None) -> List[str]:
         opts = self.options
         input_source = source or self.source
@@ -850,6 +955,9 @@ class FFmpegMediaStreamer:
             args.extend(['-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5'])
         elif not is_network:
             args.append('-re')
+        if is_network and is_playlist and opts.live_start_index is not None:
+            if re.search(r'\.m3u8?(?:$|[?#])', input_source, re.IGNORECASE):
+                args.extend(['-live_start_index', str(opts.live_start_index)])
         if opts.user_agent and is_network:
             args.extend(['-user_agent', opts.user_agent])
         if opts.before_options:
@@ -857,22 +965,42 @@ class FFmpegMediaStreamer:
         args.extend(['-i', input_source])
         return args
 
-    def _build_video_cmd(self, is_network: bool) -> List[str]:
+    def _build_video_output_args(self) -> List[str]:
         opts = self.options
-        cmd = self._build_common_input_args(is_network)
-        cmd.append('-an')
+        args: List[str] = ['-map', '0:v:0', '-an'] if self.probe_info is None or self.probe_info.has_video else ['-an']
+        gop = max(1, int(round(self.effective_fps * opts.keyframe_interval_seconds)))
 
-        gop = max(1, int(round(opts.fps * opts.keyframe_interval_seconds)))
         if opts.copy_video and opts.codec == 'H264':
-            cmd.extend(['-c:v', 'copy', '-bsf:v', 'h264_mp4toannexb', '-f', 'h264'])
-        elif opts.codec == 'VP8':
-            cmd.extend(
-                [
-                    '-vf',
+            args.extend(['-c:v', 'copy', '-bsf:v', 'h264_mp4toannexb', '-f', 'h264'])
+            if opts.extra_video_options:
+                args.extend(opts.extra_video_options)
+            args.append('pipe:1')
+            return args
+
+        if opts.match_source:
+            src_w = self.probe_info.width if self.probe_info else None
+            src_h = self.probe_info.height if self.probe_info else None
+            if src_w and src_h and src_w <= opts.width and src_h <= opts.height:
+                vf = 'scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p'
+            else:
+                vf = (
                     f'scale={opts.width}:{opts.height}:force_original_aspect_ratio=decrease,'
-                    f'pad={opts.width}:{opts.height}:(ow-iw)/2:(oh-ih)/2,format=yuv420p',
-                    '-r',
-                    str(opts.fps),
+                    'scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p'
+                )
+        else:
+            vf = (
+                f'scale={opts.width}:{opts.height}:force_original_aspect_ratio=decrease,'
+                f'pad={opts.width}:{opts.height}:(ow-iw)/2:(oh-ih)/2,format=yuv420p'
+            )
+
+        args.extend(['-vf', vf])
+        if not self._preserve_native_fps:
+            fps_arg = str(int(round(self.effective_fps)))
+            args.extend(['-r', fps_arg])
+
+        if opts.codec == 'VP8':
+            args.extend(
+                [
                     '-c:v',
                     'libvpx',
                     '-deadline',
@@ -899,21 +1027,11 @@ class FFmpegMediaStreamer:
             )
         else:
             encoder = 'h264_nvenc' if opts.hardware_acceleration else 'libx264'
-            cmd.extend(
-                [
-                    '-vf',
-                    f'scale={opts.width}:{opts.height}:force_original_aspect_ratio=decrease,'
-                    f'pad={opts.width}:{opts.height}:(ow-iw)/2:(oh-ih)/2,format=yuv420p',
-                    '-r',
-                    str(opts.fps),
-                    '-c:v',
-                    encoder,
-                ]
-            )
+            args.extend(['-c:v', encoder])
             if opts.hardware_acceleration:
-                cmd.extend(['-preset', 'p1', '-tune', 'll'])
+                args.extend(['-preset', 'p1', '-tune', 'll'])
             else:
-                cmd.extend(
+                args.extend(
                     [
                         '-preset',
                         'ultrafast',
@@ -923,7 +1041,7 @@ class FFmpegMediaStreamer:
                         'aud=1:repeat-headers=1:scenecut=0',
                     ]
                 )
-            cmd.extend(
+            args.extend(
                 [
                     '-profile:v',
                     'baseline',
@@ -945,43 +1063,66 @@ class FFmpegMediaStreamer:
             )
 
         if opts.extra_video_options:
-            cmd.extend(opts.extra_video_options)
-        cmd.append('pipe:1')
+            args.extend(opts.extra_video_options)
+        args.append('pipe:1')
+        return args
+
+    def _build_audio_output_args(self, target: str) -> List[str]:
+        opts = self.options
+        args: List[str] = [
+            '-map',
+            '0:a:0',
+            '-vn',
+            '-f',
+            's16le',
+            '-ar',
+            str(_RTP_AUDIO_CLOCK_RATE),
+            '-ac',
+            '2',
+        ]
+        if opts.extra_audio_options:
+            args.extend(opts.extra_audio_options)
+        args.append(target)
+        return args
+
+    def _build_video_cmd(self, is_network: bool, *, audio_tcp_port: Optional[int] = None) -> List[str]:
+        cmd = self._build_common_input_args(is_network)
+        cmd.extend(self._build_video_output_args())
+        if audio_tcp_port is not None:
+            cmd.extend(self._build_audio_output_args(f'tcp://127.0.0.1:{audio_tcp_port}'))
         return cmd
 
     def _build_audio_cmd(self, is_network: bool, *, source: Optional[str] = None) -> List[str]:
-        opts = self.options
         audio_input = source or self.source
         cmd = self._build_common_input_args(_is_network_source(audio_input) if source else is_network, source=audio_input)
-        cmd.extend(
-            [
-                '-vn',
-                '-f',
-                's16le',
-                '-ar',
-                str(_RTP_AUDIO_CLOCK_RATE),
-                '-ac',
-                '2',
-            ]
-        )
-        if opts.extra_audio_options:
-            cmd.extend(opts.extra_audio_options)
-        cmd.append('pipe:1')
+        cmd.extend(self._build_audio_output_args('pipe:1'))
         return cmd
 
     def start(self) -> MediaProbeInfo:
         if self._video_thread is not None:
             raise RuntimeError('FFmpegMediaStreamer has already been started')
 
-        probe = probe_media(
-            self.source,
-            ffprobe_executable=self.options.ffprobe_executable,
-            user_agent=self.options.user_agent,
-        )
-        self.probe_info = probe
+        probe = self.probe()
         is_network = _is_network_source(self.source)
+        audio_source = self.options.audio_source
+        has_audio_input = bool(audio_source) or probe.has_audio
+        opus_ready = self.options.include_audio and has_audio_input and _ensure_opus_loaded()
+        use_single_av = bool(opus_ready and not audio_source and self.options.single_process_av)
 
-        video_cmd = self._build_video_cmd(is_network)
+        _acquire_high_res_timer()
+        self._timer_acquired = True
+
+        audio_tcp_port: Optional[int] = None
+        if use_single_av:
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.bind(('127.0.0.1', 0))
+            srv.listen(1)
+            srv.settimeout(15.0)
+            audio_tcp_port = srv.getsockname()[1]
+            with self._proc_lock:
+                self._audio_listen_sock = srv
+
+        video_cmd = self._build_video_cmd(is_network, audio_tcp_port=audio_tcp_port)
         _log.debug('Starting FFmpeg video process: %s', ' '.join(video_cmd))
         video_proc = subprocess.Popen(
             video_cmd,
@@ -1000,10 +1141,14 @@ class FFmpegMediaStreamer:
                 name=f'stream-ffmpeg-stderr:{id(self):#x}',
             ).start()
 
-        audio_source = self.options.audio_source
-        has_audio_input = bool(audio_source) or probe.has_audio
-        should_stream_audio = self.options.include_audio and has_audio_input and _ensure_opus_loaded()
-        if should_stream_audio:
+        if opus_ready and use_single_av and audio_tcp_port is not None:
+            self._audio_thread = threading.Thread(
+                target=self._run_audio_tcp_loop,
+                daemon=True,
+                name=f'stream-audio-sender:{id(self):#x}',
+            )
+            self._audio_thread.start()
+        elif opus_ready:
             audio_cmd = self._build_audio_cmd(is_network, source=audio_source)
             _log.debug('Starting FFmpeg audio process: %s', ' '.join(audio_cmd))
             audio_proc = subprocess.Popen(
@@ -1017,7 +1162,7 @@ class FFmpegMediaStreamer:
                 self._audio_proc = audio_proc
             self._audio_thread = threading.Thread(
                 target=self._run_audio_loop,
-                args=(audio_proc,),
+                args=(audio_proc.stdout,),
                 daemon=True,
                 name=f'stream-audio-sender:{id(self):#x}',
             )
@@ -1035,7 +1180,7 @@ class FFmpegMediaStreamer:
         return probe
 
     def _run_video_loop(self, proc: subprocess.Popen[bytes], is_network: bool) -> None:
-        frame_duration = 1.0 / max(1, self.options.fps)
+        frame_duration = 1.0 / max(1.0, self.effective_fps)
         next_frame_time = time.monotonic()
         stdout = proc.stdout
         try:
@@ -1091,8 +1236,43 @@ class FFmpegMediaStreamer:
         except Exception:
             pass
 
-    def _run_audio_loop(self, proc: subprocess.Popen[bytes]) -> None:
-        stdout = proc.stdout
+    def _run_audio_tcp_loop(self) -> None:
+        with self._proc_lock:
+            srv = self._audio_listen_sock
+        if srv is None:
+            return
+        conn: Optional[socket.socket] = None
+        stream: Optional[BinaryIO] = None
+        try:
+            conn, addr = srv.accept()
+            if addr[0] != '127.0.0.1':
+                conn.close()
+                return
+            with self._proc_lock:
+                self._audio_conn = conn
+                self._audio_listen_sock = None
+            try:
+                srv.close()
+            except OSError:
+                pass
+            stream = conn.makefile('rb', buffering=0)
+            self._run_audio_loop(stream)
+        except OSError as exc:
+            if not self._stop_event.is_set():
+                _log.debug('Audio loopback listener stopped: %s', exc)
+        finally:
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+            if conn is not None:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    def _run_audio_loop(self, stdout: Optional[BinaryIO]) -> None:
         if stdout is None:
             return
         frame_bytes = opus.Encoder.FRAME_SIZE
@@ -1163,10 +1343,24 @@ class FFmpegMediaStreamer:
         with self._proc_lock:
             video_proc = self._video_proc
             audio_proc = self._audio_proc
+            listen_sock = self._audio_listen_sock
+            audio_conn = self._audio_conn
             self._video_proc = None
             self._audio_proc = None
+            self._audio_listen_sock = None
+            self._audio_conn = None
+            release_timer = self._timer_acquired
+            self._timer_acquired = False
+        for sock in (audio_conn, listen_sock):
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
         self._terminate_proc(video_proc)
         self._terminate_proc(audio_proc)
+        if release_timer:
+            _release_high_res_timer()
 
     def _fire_after(self) -> None:
         if self._after_called or self.after is None:

@@ -73,16 +73,19 @@ YTDLP_BIN = os.environ.get('YTDLP_BIN', 'yt-dlp').strip() or 'yt-dlp'
 YTDLP_COOKIES = os.environ.get('YTDLP_COOKIES', '').strip()
 
 STREAM_OPTIONS = discord.StreamOptions(
-    width=1280,
-    height=720,
-    fps=25,
-    bitrate_kbps=1500,
-    max_bitrate_kbps=2500,
+    width=1920,
+    height=1080,
+    fps=60,
+    bitrate_kbps=2000,
+    max_bitrate_kbps=3500,
     codec='H264',
     hardware_acceleration=False,
     include_audio=True,
     keyframe_interval_seconds=2.0,
     user_agent=DEFAULT_USER_AGENT,
+    match_source=True,
+    live_start_index=-1,
+    single_process_av=True,
 )
 
 bot = commands.Bot(
@@ -188,15 +191,11 @@ async def _prepare_stream(target: str) -> tuple[str, str, discord.StreamOptions,
         return target, target, STREAM_OPTIONS, False
 
     resolved = await asyncio.to_thread(_resolve_with_ytdlp_sync, target)
-    raw_fps = resolved.get('fps')
-    target_fps = 25
-    if isinstance(raw_fps, (int, float)) and raw_fps > 0:
-        target_fps = max(15, min(30, int(round(raw_fps))))
 
     opts = discord.StreamOptions(
         width=STREAM_OPTIONS.width,
         height=STREAM_OPTIONS.height,
-        fps=target_fps,
+        fps=STREAM_OPTIONS.fps,
         bitrate_kbps=STREAM_OPTIONS.bitrate_kbps,
         max_bitrate_kbps=STREAM_OPTIONS.max_bitrate_kbps,
         codec=STREAM_OPTIONS.codec,
@@ -205,6 +204,9 @@ async def _prepare_stream(target: str) -> tuple[str, str, discord.StreamOptions,
         keyframe_interval_seconds=STREAM_OPTIONS.keyframe_interval_seconds,
         user_agent=str(resolved['user_agent']),
         audio_source=str(resolved['audio_url']) if resolved.get('audio_url') else None,
+        match_source=True,
+        live_start_index=STREAM_OPTIONS.live_start_index,
+        single_process_av=STREAM_OPTIONS.single_process_av,
     )
     return str(resolved['video_url']), str(resolved['title']), opts, True
 
@@ -280,11 +282,12 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
         has_audio = probe.has_audio or bool(opts.audio_source)
         audio_state = 'enabled (split)' if opts.audio_source else ('enabled' if has_audio else 'no audio track')
         mode_label = 'yt-dlp' if via_ytdlp else 'direct'
+        fps_label = f'{probe.fps:.2f}'.rstrip('0').rstrip('.') if probe.fps else str(opts.fps)
         await status_msg.edit(
             content=(
                 f'Live streaming **{label}** (`{mode_label}`)\n'
                 f'Source: `{probe.video_codec or "?"} {probe.width or "?"}x{probe.height or "?"}` | '
-                f'FPS: `{opts.fps}` | Audio: `{audio_state}` | Codec: `{opts.codec}` | '
+                f'FPS: `{fps_label}` | Audio: `{audio_state}` | Codec: `{opts.codec}` | '
                 f'DAVE ready: `{stream_client.dave_ready}`'
             )
         )
@@ -314,11 +317,12 @@ async def cmd_cam(ctx: commands.Context, *, target: str = '') -> None:
         has_audio = probe.has_audio or bool(opts.audio_source)
         audio_state = 'enabled (split)' if opts.audio_source else ('enabled' if has_audio else 'no audio track')
         mode_label = 'yt-dlp' if via_ytdlp else 'direct'
+        fps_label = f'{probe.fps:.2f}'.rstrip('0').rstrip('.') if probe.fps else str(opts.fps)
         await status_msg.edit(
             content=(
                 f'Camera streaming **{label}** (`{mode_label}`)\n'
                 f'Source: `{probe.video_codec or "?"} {probe.width or "?"}x{probe.height or "?"}` | '
-                f'FPS: `{opts.fps}` | Audio: `{audio_state}` | Codec: `{opts.codec}`'
+                f'FPS: `{fps_label}` | Audio: `{audio_state}` | Codec: `{opts.codec}`'
             )
         )
     except Exception as exc:

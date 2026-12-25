@@ -37,6 +37,7 @@ from discord.stream_client import StreamClient, StreamConnectionState
 from discord.video_player import (
     FFmpegMediaStreamer,
     H264AccessUnitReader,
+    MediaProbeInfo,
     MediaTransportEncryptor,
     RtpMediaSender,
     StreamOptions,
@@ -220,6 +221,30 @@ class VideoStreamingTests(unittest.TestCase):
         self.assertIn('-reconnect', video_args)
         self.assertNotIn('-reconnect', audio_args)
         self.assertIn('https://example.com/audio/live.m3u8', audio_args)
+
+    def test_match_source_live_edge_and_single_process_av(self) -> None:
+        opts = StreamOptions(width=1920, height=1080, fps=60, match_source=True, live_start_index=-1)
+        sender = RtpMediaSender(object(), codec='H264', fps=60)
+        streamer = FFmpegMediaStreamer('https://example.com/live/tv.m3u8', sender, opts)
+        streamer._apply_probe(MediaProbeInfo(has_video=True, has_audio=True, width=1280, height=720, fps=30.0))
+
+        self.assertEqual(streamer.effective_width, 1280)
+        self.assertEqual(streamer.effective_height, 720)
+        self.assertEqual(streamer.effective_fps, 30.0)
+        cmd = streamer._build_video_cmd(is_network=True, audio_tcp_port=45678)
+        self.assertIn('-live_start_index', cmd)
+        self.assertEqual(cmd[cmd.index('-live_start_index') + 1], '-1')
+        self.assertNotIn('-r', cmd)
+        self.assertIn('tcp://127.0.0.1:45678', cmd)
+
+        # Downscale sources exceeding the configured cap while preserving aspect ratio.
+        streamer._apply_probe(MediaProbeInfo(has_video=True, has_audio=False, width=3840, height=2160, fps=120.0))
+        self.assertEqual(streamer.effective_width, 1920)
+        self.assertEqual(streamer.effective_height, 1080)
+        self.assertEqual(streamer.effective_fps, 60.0)
+        cmd_4k = streamer._build_video_cmd(is_network=True)
+        self.assertIn('-r', cmd_4k)
+        self.assertEqual(cmd_4k[cmd_4k.index('-r') + 1], '60')
 
     def test_dave_transition_compatibility(self) -> None:
         class _FakeDave02:
