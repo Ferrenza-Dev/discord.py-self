@@ -228,7 +228,7 @@ active_votes: dict[int, dict[str, object]] = {}
 
 
 def _is_human_caller(ctx: commands.Context) -> bool:
-    return not ctx.author.bot and ctx.webhook_id is None
+    return not ctx.author.bot and ctx.message.webhook_id is None
 
 
 def _is_owner(ctx: commands.Context) -> bool:
