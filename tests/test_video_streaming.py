@@ -875,6 +875,30 @@ class VideoStreamingTests(unittest.TestCase):
             self.assertIn('[a_out]', cmd)
             self.assertNotIn('-af', cmd)
 
+    def test_aspect_ratio_and_subtitle_filter_chain(self) -> None:
+        with self.assertRaises(ValueError):
+            StreamOptions(aspect_ratio='invalid')
+
+        opts = StreamOptions(
+            width=1280,
+            height=720,
+            fps=30,
+            aspect_ratio='2.40:1',
+            subtitle_path='C:\\subs\\movie[1].srt',
+        )
+        sender = RtpMediaSender(object(), codec='H264', fps=30)
+        streamer = FFmpegMediaStreamer('https://example.com/movie.mp4', sender, opts)
+        streamer._apply_probe(MediaProbeInfo(has_video=True, has_audio=True, width=1920, height=1080, fps=24.0))
+        self.assertEqual(streamer.effective_width, 1280)
+        self.assertEqual(streamer.effective_height, 532)
+
+        cmd = streamer._build_video_output_args()
+        vf = cmd[cmd.index('-vf') + 1]
+        self.assertIn('scale=1280:532:force_original_aspect_ratio=decrease', vf)
+        self.assertIn('pad=1280:532:(ow-iw)/2:(oh-ih)/2', vf)
+        self.assertIn(r"subtitles='C\:/subs/movie\[1\].srt'", vf)
+        self.assertTrue(vf.endswith('format=yuv420p'))
+
 
 if __name__ == '__main__':
     unittest.main()

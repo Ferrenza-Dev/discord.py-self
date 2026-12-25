@@ -2,9 +2,14 @@ import asyncio
 import json
 import logging
 import os
+import re
+import shlex
 import subprocess
 import sys
-from urllib.parse import urlparse
+import tempfile
+import urllib.request
+from dataclasses import dataclass
+from urllib.parse import parse_qs, urlparse
 
 # Prioritize the local forked discord.py-self checkout.
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -37,8 +42,32 @@ YTDLP_HOST_SUFFIXES = (
     'twitter.com',
     'dailymotion.com',
     'bilibili.com',
+    'bilibili.tv',
+    'bstation.tv',
+    'drive.google.com',
+    'drive.usercontent.google.com',
 )
 DIRECT_MEDIA_EXTS = ('.m3u8', '.m3u', '.mpd', '.ts', '.mp4', '.mkv', '.webm', '.mov', '.flv', '.avi', '.mp3', '.aac')
+SUBTITLE_EXTS = ('.srt', '.vtt', '.ass', '.ssa')
+MAX_SUBTITLE_BYTES = 5 * 1024 * 1024
+VIDEO_PRESETS: dict[str, tuple[int, int, int, int, int]] = {
+    'sd': (854, 480, 30, 1000, 1800),
+    'hd': (1280, 720, 30, 2000, 3200),
+}
+GDRIVE_ID_RE = re.compile(r'/file/d/([A-Za-z0-9_-]{10,})')
+
+
+@dataclass
+class LiveCommandArgs:
+    audio_target: str = 'stream'
+    target: str = ''
+    width: int | None = None
+    height: int | None = None
+    fps: int | None = None
+    title: str | None = None
+    subtitle: str | None = None
+    aspect_ratio: str | None = None
+    preset: str | None = None
 
 logging.basicConfig(
     level=logging.INFO,
@@ -112,6 +141,29 @@ def _is_authorized(ctx: commands.Context) -> bool:
     return False
 
 
+def _normalize_gdrive_url(url: str) -> str:
+    parsed = urlparse(url.strip())
+    host = (parsed.hostname or '').lower()
+    if host not in ('drive.google.com', 'drive.usercontent.google.com'):
+        return url
+    file_id: str | None = None
+    qs = parse_qs(parsed.query)
+    if 'id' in qs and qs['id']:
+        file_id = qs['id'][0].strip()
+    else:
+        match = GDRIVE_ID_RE.search(parsed.path)
+        if match:
+            file_id = match.group(1)
+    if file_id:
+        return f'https://drive.google.com/file/d/{file_id}/view'
+    return url
+
+
+def _is_gdrive_url(url: str) -> bool:
+    host = (urlparse(url.strip()).hostname or '').lower()
+    return host in ('drive.google.com', 'drive.usercontent.google.com')
+
+
 def _should_use_ytdlp(target: str) -> bool:
     stripped = target.strip()
     if stripped.lower().startswith(('ytsearch:', 'ytsearch1:', 'scsearch:')):
@@ -119,25 +171,41 @@ def _should_use_ytdlp(target: str) -> bool:
     parsed = urlparse(stripped)
     if parsed.scheme not in ('http', 'https'):
         return not os.path.exists(stripped)
+    host = (parsed.hostname or '').lower()
+    if host in ('drive.google.com', 'drive.usercontent.google.com'):
+        return True
     path_lower = parsed.path.lower()
     if path_lower.endswith(DIRECT_MEDIA_EXTS):
         return False
-    host = (parsed.hostname or '').lower()
     return any(host == suffix or host.endswith('.' + suffix) for suffix in YTDLP_HOST_SUFFIXES)
 
 
-def _resolve_with_ytdlp_sync(target: str) -> dict[str, object]:
-    query = target.strip()
+def _resolve_with_ytdlp_sync(target: str, *, max_height: int = 720) -> dict[str, object]:
+    query = _normalize_gdrive_url(target.strip())
     parsed = urlparse(query)
     if parsed.scheme not in ('http', 'https') and not query.lower().startswith(('ytsearch:', 'ytsearch1:')):
         query = f'ytsearch1:{query}'
+
+    safe_h = max(144, int(max_height))
+    if _is_gdrive_url(query):
+        # Prefer muxed MP4+AAC on Google Drive so playback uses a single FFmpeg process.
+        fmt = (
+            f'best[vcodec^=avc1][acodec!=none][height<={safe_h}]/'
+            f'bestvideo[vcodec^=avc1][height<={safe_h}]+bestaudio/'
+            f'best[height<={safe_h}]/best'
+        )
+    else:
+        fmt = (
+            f'bestvideo[vcodec^=avc1][height<={safe_h}]+bestaudio/'
+            f'best[vcodec^=avc1][height<={safe_h}]/best[height<={safe_h}]/best'
+        )
 
     cmd = [
         YTDLP_BIN,
         '--no-playlist',
         '--no-warnings',
         '-f',
-        'bestvideo[vcodec^=avc1][height<=720]+bestaudio/best[vcodec^=avc1][height<=720]/best[height<=720]/best',
+        fmt,
         '--dump-single-json',
     ]
     if YTDLP_COOKIES and os.path.isfile(YTDLP_COOKIES):
@@ -194,14 +262,158 @@ def _resolve_with_ytdlp_sync(target: str) -> dict[str, object]:
     }
 
 
-async def _prepare_stream(target: str, *, audio_target: str = 'stream') -> tuple[str, str, discord.StreamOptions, bool]:
+def _parse_resolution(raw: str) -> tuple[int, int]:
+    val = raw.strip().lower().rstrip('p')
+    if 'x' in val:
+        w_s, h_s = val.split('x', 1)
+        w = int(w_s)
+        h = int(h_s)
+    else:
+        h = int(val)
+        w = int(round(h * 16 / 9))
+    w = max(160, w - (w % 2))
+    h = max(120, h - (h % 2))
+    return w, h
+
+
+def _parse_live_args(raw: str) -> LiveCommandArgs:
+    result = LiveCommandArgs(audio_target=STREAM_OPTIONS.audio_target)
+    stripped = raw.strip()
+    if not stripped:
+        return result
+
+    try:
+        tokens = shlex.split(stripped)
+    except ValueError:
+        tokens = stripped.split()
+
+    target_parts: list[str] = []
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == '--mic':
+            result.audio_target = 'mic'
+        elif tok == '--stream':
+            result.audio_target = 'stream'
+        elif tok.startswith('--r='):
+            result.width, result.height = _parse_resolution(tok[4:])
+        elif tok == '--r' and idx + 1 < len(tokens):
+            idx += 1
+            result.width, result.height = _parse_resolution(tokens[idx])
+        elif tok.startswith('--f='):
+            result.fps = max(1, min(60, int(tok[4:])))
+        elif tok == '--f' and idx + 1 < len(tokens):
+            idx += 1
+            result.fps = max(1, min(60, int(tokens[idx])))
+        elif tok.startswith('--t='):
+            result.title = tok[4:].strip()
+        elif tok == '--t' and idx + 1 < len(tokens):
+            idx += 1
+            result.title = tokens[idx].strip()
+        elif tok.startswith('--st='):
+            result.subtitle = tok[5:].strip()
+        elif tok == '--st' and idx + 1 < len(tokens):
+            idx += 1
+            result.subtitle = tokens[idx].strip()
+        elif tok.startswith('--ar='):
+            result.aspect_ratio = tok[5:].strip()
+        elif tok == '--ar' and idx + 1 < len(tokens):
+            idx += 1
+            result.aspect_ratio = tokens[idx].strip()
+        elif tok.startswith('--p='):
+            result.preset = tok[4:].strip().lower()
+        elif tok == '--p' and idx + 1 < len(tokens):
+            idx += 1
+            result.preset = tokens[idx].strip().lower()
+        else:
+            target_parts.append(tok)
+        idx += 1
+
+    if result.preset is not None and result.preset not in VIDEO_PRESETS:
+        raise ValueError(f'Unknown preset {result.preset!r}; expected SD or HD.')
+    result.target = ' '.join(target_parts).strip()
+    return result
+
+
+def _download_subtitle_sync(url: str) -> str:
+    parsed = urlparse(url.strip())
+    if parsed.scheme not in ('http', 'https'):
+        raise ValueError('Subtitle link must start with http:// or https://')
+    ext = os.path.splitext(parsed.path)[1].lower()
+    if ext not in SUBTITLE_EXTS:
+        ext = '.srt'
+    req = urllib.request.Request(url.strip(), headers={'User-Agent': DEFAULT_USER_AGENT})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        data = resp.read(MAX_SUBTITLE_BYTES + 1)
+    if len(data) > MAX_SUBTITLE_BYTES:
+        raise ValueError('Subtitle file exceeds 5 MB limit.')
+    with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as handle:
+        handle.write(data)
+        return handle.name
+
+
+async def _fetch_subtitle(ctx: commands.Context, subtitle_arg: str | None) -> str | None:
+    if not subtitle_arg:
+        return None
+    if subtitle_arg.lower() == 'this':
+        attachments = list(ctx.message.attachments)
+        if not attachments:
+            raise ValueError('No subtitle file attached to this message.')
+        picked = next(
+            (att for att in attachments if att.filename.lower().endswith(SUBTITLE_EXTS)),
+            attachments[0],
+        )
+        ext = os.path.splitext(picked.filename)[1].lower()
+        if ext not in SUBTITLE_EXTS:
+            ext = '.srt'
+        raw = await picked.read()
+        if len(raw) > MAX_SUBTITLE_BYTES:
+            raise ValueError('Attached subtitle exceeds 5 MB limit.')
+        with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as handle:
+            handle.write(raw)
+            return handle.name
+    return await asyncio.to_thread(_download_subtitle_sync, subtitle_arg)
+
+
+def _cleanup_temp_file(path: str | None) -> None:
+    if not path:
+        return
+    try:
+        if os.path.isfile(path):
+            os.remove(path)
+    except OSError:
+        pass
+
+
+async def _prepare_stream(
+    target: str,
+    *,
+    parsed_args: LiveCommandArgs,
+    subtitle_path: str | None = None,
+) -> tuple[str, str, discord.StreamOptions, bool]:
+    width = STREAM_OPTIONS.width
+    height = STREAM_OPTIONS.height
+    fps = STREAM_OPTIONS.fps
+    bitrate = STREAM_OPTIONS.bitrate_kbps
+    max_bitrate = STREAM_OPTIONS.max_bitrate_kbps
+
+    if parsed_args.preset is not None:
+        width, height, fps, bitrate, max_bitrate = VIDEO_PRESETS[parsed_args.preset]
+    if parsed_args.width is not None and parsed_args.height is not None:
+        width, height = parsed_args.width, parsed_args.height
+    if parsed_args.fps is not None:
+        fps = parsed_args.fps
+
+    explicit_resize = parsed_args.preset is not None or parsed_args.height is not None or parsed_args.fps is not None
+    match_source = (parsed_args.aspect_ratio is None) and (not explicit_resize or STREAM_OPTIONS.match_source)
+
     if not _should_use_ytdlp(target):
-        base = discord.StreamOptions(
-            width=STREAM_OPTIONS.width,
-            height=STREAM_OPTIONS.height,
-            fps=STREAM_OPTIONS.fps,
-            bitrate_kbps=STREAM_OPTIONS.bitrate_kbps,
-            max_bitrate_kbps=STREAM_OPTIONS.max_bitrate_kbps,
+        opts = discord.StreamOptions(
+            width=width,
+            height=height,
+            fps=fps,
+            bitrate_kbps=bitrate,
+            max_bitrate_kbps=max_bitrate,
             codec=STREAM_OPTIONS.codec,
             hardware_acceleration=STREAM_OPTIONS.hardware_acceleration,
             include_audio=STREAM_OPTIONS.include_audio,
@@ -209,22 +421,24 @@ async def _prepare_stream(target: str, *, audio_target: str = 'stream') -> tuple
             rtcp_sender_reports=STREAM_OPTIONS.rtcp_sender_reports,
             stream_preview=STREAM_OPTIONS.stream_preview,
             user_agent=STREAM_OPTIONS.user_agent,
-            match_source=STREAM_OPTIONS.match_source,
+            match_source=match_source,
             live_start_index=STREAM_OPTIONS.live_start_index,
             single_process_av=STREAM_OPTIONS.single_process_av,
-            audio_target=audio_target,
+            audio_target=parsed_args.audio_target,
             audio_visualizer=STREAM_OPTIONS.audio_visualizer,
+            aspect_ratio=parsed_args.aspect_ratio,
+            subtitle_path=subtitle_path,
         )
-        return target, target, base, False
+        return target, parsed_args.title or target, opts, False
 
-    resolved = await asyncio.to_thread(_resolve_with_ytdlp_sync, target)
+    resolved = await asyncio.to_thread(_resolve_with_ytdlp_sync, target, max_height=height)
 
     opts = discord.StreamOptions(
-        width=STREAM_OPTIONS.width,
-        height=STREAM_OPTIONS.height,
-        fps=STREAM_OPTIONS.fps,
-        bitrate_kbps=STREAM_OPTIONS.bitrate_kbps,
-        max_bitrate_kbps=STREAM_OPTIONS.max_bitrate_kbps,
+        width=width,
+        height=height,
+        fps=fps,
+        bitrate_kbps=bitrate,
+        max_bitrate_kbps=max_bitrate,
         codec=STREAM_OPTIONS.codec,
         hardware_acceleration=STREAM_OPTIONS.hardware_acceleration,
         include_audio=True,
@@ -233,27 +447,15 @@ async def _prepare_stream(target: str, *, audio_target: str = 'stream') -> tuple
         stream_preview=STREAM_OPTIONS.stream_preview,
         user_agent=str(resolved['user_agent']),
         audio_source=str(resolved['audio_url']) if resolved.get('audio_url') else None,
-        match_source=True,
+        match_source=match_source,
         live_start_index=STREAM_OPTIONS.live_start_index,
         single_process_av=STREAM_OPTIONS.single_process_av,
-        audio_target=audio_target,
+        audio_target=parsed_args.audio_target,
         audio_visualizer=STREAM_OPTIONS.audio_visualizer,
+        aspect_ratio=parsed_args.aspect_ratio,
+        subtitle_path=subtitle_path,
     )
-    return str(resolved['video_url']), str(resolved['title']), opts, True
-
-
-def _parse_live_args(raw: str) -> tuple[str, str]:
-    stripped = raw.strip()
-    audio_target = STREAM_OPTIONS.audio_target
-    if stripped.startswith('--mic '):
-        return 'mic', stripped[6:].strip()
-    if stripped == '--mic':
-        return 'mic', ''
-    if stripped.startswith('--stream '):
-        return 'stream', stripped[9:].strip()
-    if stripped == '--stream':
-        return 'stream', ''
-    return audio_target, stripped
+    return str(resolved['video_url']), parsed_args.title or str(resolved['title']), opts, True
 
 
 async def _ensure_voice(ctx: commands.Context) -> discord.VideoVoiceClient | None:
@@ -318,7 +520,7 @@ def _make_slate_options(audio_target: str) -> discord.StreamOptions:
     )
 
 
-@bot.command(name='live')
+@bot.command(name='live', aliases=['dvideo', 'pvideo', 'playvideo', 'pv'])
 async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
     if not _is_authorized(ctx):
         return
@@ -326,8 +528,13 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
         await ctx.send('Run this command inside a guild.')
         return
 
-    audio_target, parsed_target = _parse_live_args(target)
-    resolved_target = parsed_target or DEFAULT_STREAM_URL
+    try:
+        parsed_args = _parse_live_args(target)
+    except ValueError as exc:
+        await ctx.send(f'Invalid option: `{exc}`')
+        return
+    audio_target = parsed_args.audio_target
+    resolved_target = parsed_args.target or DEFAULT_STREAM_URL
 
     vc = await _ensure_voice(ctx)
     if vc is None:
@@ -352,11 +559,17 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
             await status_msg.edit(content='Failed to start standby screen. Check terminal logs.')
         return
 
-    status_msg = await ctx.send(f'Loading Go Live stream (`{audio_target}`): `{resolved_target}`')
+    status_msg = await ctx.send(f'Loading Go Live stream (`{audio_target}`): `{parsed_args.title or resolved_target}`')
+    temp_sub_path: str | None = None
     try:
         # Show the animated spinner immediately while resolving and starting the target source.
         await stream_client.play_slate('Loading...', spinner=True, options=slate_opts)
-        video_url, label, opts, via_ytdlp = await _prepare_stream(resolved_target, audio_target=audio_target)
+        temp_sub_path = await _fetch_subtitle(ctx, parsed_args.subtitle)
+        video_url, label, opts, via_ytdlp = await _prepare_stream(
+            resolved_target,
+            parsed_args=parsed_args,
+            subtitle_path=temp_sub_path,
+        )
         live_streamer_ref: dict[str, object] = {}
 
         async def _return_to_idle(expected: object) -> None:
@@ -370,6 +583,7 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
                 print(f'[LIVE] Failed to return to No Live slate: {idle_exc}')
 
         def _after(error: Exception | None) -> None:
+            _cleanup_temp_file(temp_sub_path)
             if error:
                 print(f'[LIVE] Stream ended with error: {error}')
             else:
@@ -386,23 +600,29 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
         )
         mode_label = 'yt-dlp' if via_ytdlp else 'direct'
         if probe.has_video:
-            source_label = f'{probe.video_codec or "?"} {probe.width or "?"}x{probe.height or "?"}'
-            fps_label = f'{probe.fps:.2f}'.rstrip('0').rstrip('.') if probe.fps else str(opts.fps)
+            eff_w = getattr(stream_client._streamer, 'effective_width', probe.width or '?')
+            eff_h = getattr(stream_client._streamer, 'effective_height', probe.height or '?')
+            eff_fps = getattr(stream_client._streamer, 'effective_fps', probe.fps or opts.fps)
+            source_label = f'{probe.video_codec or "?"} {eff_w}x{eff_h}'
+            fps_label = f'{float(eff_fps):.2f}'.rstrip('0').rstrip('.')
         elif opts.audio_visualizer != 'none':
             source_label = f'audio-only ({opts.audio_visualizer} {opts.visualizer_width}x{opts.visualizer_height})'
             fps_label = str(opts.visualizer_fps)
         else:
             source_label = 'audio-only (256x144 dark)'
             fps_label = '2'
+        sub_label = ' | Sub: `on`' if temp_sub_path else ''
+        ar_label = f' | AR: `{opts.aspect_ratio}`' if opts.aspect_ratio else ''
         await status_msg.edit(
             content=(
                 f'Live streaming **{label}** (`{mode_label}`)\n'
                 f'Source: `{source_label}` | '
-                f'FPS: `{fps_label}` | Audio: `{audio_state}` | Codec: `{opts.codec}` | '
+                f'FPS: `{fps_label}`{ar_label}{sub_label} | Audio: `{audio_state}` | Codec: `{opts.codec}` | '
                 f'DAVE ready: `{stream_client.dave_ready}`'
             )
         )
     except Exception as exc:
+        _cleanup_temp_file(temp_sub_path)
         print(f'[LIVE] Failed to start stream: {exc}')
         if stream_client.is_connected():
             try:
@@ -417,7 +637,12 @@ async def cmd_cam(ctx: commands.Context, *, target: str = '') -> None:
     if not _is_authorized(ctx):
         return
 
-    resolved_target = target.strip() or DEFAULT_STREAM_URL
+    try:
+        parsed_args = _parse_live_args(target)
+    except ValueError as exc:
+        await ctx.send(f'Invalid option: `{exc}`')
+        return
+    resolved_target = parsed_args.target or DEFAULT_STREAM_URL
     if not resolved_target:
         await ctx.send('Usage: `!cam <url or search query>` (or set `STREAM_URL`).')
         return
@@ -426,10 +651,16 @@ async def cmd_cam(ctx: commands.Context, *, target: str = '') -> None:
     if vc is None:
         return
 
-    status_msg = await ctx.send(f'Preparing camera video: `{resolved_target}`')
+    status_msg = await ctx.send(f'Preparing camera video: `{parsed_args.title or resolved_target}`')
+    temp_sub_path: str | None = None
     try:
-        video_url, label, opts, via_ytdlp = await _prepare_stream(resolved_target)
-        probe = await vc.play_video(video_url, options=opts)
+        temp_sub_path = await _fetch_subtitle(ctx, parsed_args.subtitle)
+        video_url, label, opts, via_ytdlp = await _prepare_stream(
+            resolved_target,
+            parsed_args=parsed_args,
+            subtitle_path=temp_sub_path,
+        )
+        probe = await vc.play_video(video_url, options=opts, after=lambda _err: _cleanup_temp_file(temp_sub_path))
         has_audio = probe.has_audio or bool(opts.audio_source)
         audio_state = 'enabled (split)' if opts.audio_source else ('enabled' if has_audio else 'no audio track')
         mode_label = 'yt-dlp' if via_ytdlp else 'direct'
@@ -442,6 +673,7 @@ async def cmd_cam(ctx: commands.Context, *, target: str = '') -> None:
             )
         )
     except Exception as exc:
+        _cleanup_temp_file(temp_sub_path)
         print(f'[CAM] Failed to start camera stream: {exc}')
         await status_msg.edit(content='Failed to start camera stream. Check terminal logs.')
 

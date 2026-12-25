@@ -134,6 +134,42 @@ def normalize_audio_visualizer(mode: str) -> str:
     )
 
 
+def _parse_aspect_ratio(raw: str) -> Tuple[float, float]:
+    cleaned = raw.strip().replace('/', ':')
+    if ':' not in cleaned:
+        raise ValueError(f'Invalid aspect_ratio {raw!r}; expected format like "16:9", "4:3", or "2.40:1"')
+    num_s, den_s = cleaned.split(':', 1)
+    try:
+        num = float(num_s)
+        den = float(den_s)
+    except ValueError as exc:
+        raise ValueError(f'Invalid aspect_ratio {raw!r}') from exc
+    if num <= 0 or den <= 0:
+        raise ValueError(f'aspect_ratio values must be positive: {raw!r}')
+    return num, den
+
+
+def _fit_aspect_ratio(box_w: int, box_h: int, ratio_w: float, ratio_h: float) -> Tuple[int, int]:
+    target = ratio_w / ratio_h
+    if (box_w / box_h) > target:
+        out_h = box_h
+        out_w = max(2, int(round(box_h * target)))
+    else:
+        out_w = box_w
+        out_h = max(2, int(round(box_w / target)))
+    return max(2, out_w - (out_w % 2)), max(2, out_h - (out_h % 2))
+
+
+def _escape_filter_path(path: str) -> str:
+    return (
+        path.replace('\\', '/')
+        .replace(':', r'\:')
+        .replace("'", r"\'")
+        .replace('[', r'\[')
+        .replace(']', r'\]')
+    )
+
+
 def normalize_video_codec(codec: str) -> str:
     """Normalize a video codec name to ``H264`` or ``VP8``."""
     upper = codec.strip().upper().replace('.', '')
@@ -281,11 +317,15 @@ class StreamOptions:
     visualizer_width: int = 640
     visualizer_height: int = 360
     visualizer_fps: int = 15
+    aspect_ratio: Optional[str] = None
+    subtitle_path: Optional[str] = None
 
     def __post_init__(self) -> None:
         self.codec = normalize_video_codec(self.codec)
         self.audio_target = normalize_audio_target(self.audio_target)
         self.audio_visualizer = normalize_audio_visualizer(self.audio_visualizer)
+        if self.aspect_ratio is not None:
+            _parse_aspect_ratio(self.aspect_ratio)
         if self.preview_interval_seconds <= 0:
             raise ValueError('preview_interval_seconds must be positive')
         if self.visualizer_width < 160 or self.visualizer_height < 120:
@@ -1134,6 +1174,16 @@ class FFmpegMediaStreamer:
                 self.effective_fps = 2.0
             return
 
+        if opts.aspect_ratio is not None:
+            ar_w, ar_h = _parse_aspect_ratio(opts.aspect_ratio)
+            self.effective_width, self.effective_height = _fit_aspect_ratio(opts.width, opts.height, ar_w, ar_h)
+            if info.fps and 1.0 <= info.fps <= 120.0 and opts.match_source and info.fps <= opts.fps + 0.05:
+                self.effective_fps = info.fps
+                self._preserve_native_fps = True
+            else:
+                self.effective_fps = float(opts.fps)
+            return
+
         if not opts.match_source:
             self.effective_width = opts.width
             self.effective_height = opts.height
@@ -1286,21 +1336,32 @@ class FFmpegMediaStreamer:
             args.append('pipe:1')
             return args
 
-        if opts.match_source:
+        if opts.aspect_ratio is not None:
+            out_w = self.effective_width
+            out_h = self.effective_height
+            vf_parts = [
+                f'scale={out_w}:{out_h}:force_original_aspect_ratio=decrease',
+                f'pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2',
+            ]
+        elif opts.match_source:
             src_w = self.probe_info.width if self.probe_info else None
             src_h = self.probe_info.height if self.probe_info else None
             if src_w and src_h and src_w <= opts.width and src_h <= opts.height:
-                vf = 'scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p'
+                vf_parts = ['scale=trunc(iw/2)*2:trunc(ih/2)*2']
             else:
-                vf = (
-                    f'scale={opts.width}:{opts.height}:force_original_aspect_ratio=decrease,'
-                    'scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p'
-                )
+                vf_parts = [
+                    f'scale={opts.width}:{opts.height}:force_original_aspect_ratio=decrease',
+                    'scale=trunc(iw/2)*2:trunc(ih/2)*2',
+                ]
         else:
-            vf = (
-                f'scale={opts.width}:{opts.height}:force_original_aspect_ratio=decrease,'
-                f'pad={opts.width}:{opts.height}:(ow-iw)/2:(oh-ih)/2,format=yuv420p'
-            )
+            vf_parts = [
+                f'scale={opts.width}:{opts.height}:force_original_aspect_ratio=decrease',
+                f'pad={opts.width}:{opts.height}:(ow-iw)/2:(oh-ih)/2',
+            ]
+        if opts.subtitle_path:
+            vf_parts.append(f"subtitles='{_escape_filter_path(opts.subtitle_path)}'")
+        vf_parts.append('format=yuv420p')
+        vf = ','.join(vf_parts)
 
         args.extend(['-vf', vf, '-fps_mode', 'cfr'])
         if not self._preserve_native_fps:
