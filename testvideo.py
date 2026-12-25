@@ -167,6 +167,15 @@ def _is_gdrive_url(url: str) -> bool:
     return host in ('drive.google.com', 'drive.usercontent.google.com')
 
 
+def _is_youtube_url(url: str) -> bool:
+    stripped = url.strip().lower()
+    if stripped.startswith(('ytsearch:', 'ytsearch1:')):
+        return True
+    host = (urlparse(stripped).hostname or '').lower()
+    yt_hosts = ('youtube.com', 'youtu.be', 'music.youtube.com')
+    return any(host == suffix or host.endswith('.' + suffix) for suffix in yt_hosts)
+
+
 def _should_use_ytdlp(target: str) -> bool:
     stripped = target.strip()
     if stripped.lower().startswith(('ytsearch:', 'ytsearch1:', 'scsearch:')):
@@ -196,6 +205,15 @@ def _resolve_with_ytdlp_sync(target: str, *, max_height: int = 720) -> dict[str,
             f'best[vcodec^=avc1][acodec!=none][height<={safe_h}]/'
             f'bestvideo[vcodec^=avc1][height<={safe_h}]+bestaudio/'
             f'best[height<={safe_h}]/best'
+        )
+    elif _is_youtube_url(query):
+        # Prefer HLS (m3u8) on YouTube to avoid flaky 403 errors from direct HTTPS DASH URLs.
+        fmt = (
+            f'bestvideo[vcodec^=avc1][protocol*=m3u8][height<={safe_h}]+bestaudio[protocol*=m3u8]/'
+            f'bestvideo[protocol*=m3u8][height<={safe_h}]+bestaudio[protocol*=m3u8]/'
+            f'best[protocol*=m3u8][height<={safe_h}]/'
+            f'bestvideo[vcodec^=avc1][height<={safe_h}]+bestaudio/'
+            f'best[vcodec^=avc1][height<={safe_h}]/best[height<={safe_h}]/best'
         )
     else:
         fmt = (
@@ -240,11 +258,16 @@ def _resolve_with_ytdlp_sync(target: str, *, max_height: int = 720) -> dict[str,
             headers = fmt.get('http_headers') or {}
             if not user_agent and isinstance(headers, dict):
                 user_agent = headers.get('User-Agent')
+            has_audio_fmt = (
+                acodec != 'none'
+                or fmt.get('audio_ext') not in (None, 'none')
+                or str(fmt.get('resolution') or '').lower() == 'audio only'
+            )
             if vcodec != 'none' and not video_url:
                 video_url = fmt_url
                 if fmt.get('fps'):
                     fps = fmt.get('fps')
-            elif acodec != 'none' and not audio_url:
+            elif vcodec == 'none' and has_audio_fmt and not audio_url:
                 audio_url = fmt_url
     else:
         video_url = data.get('url')
@@ -501,7 +524,7 @@ async def _prepare_stream(
         user_agent=str(resolved['user_agent']),
         audio_source=str(resolved['audio_url']) if resolved.get('audio_url') else None,
         match_source=match_source,
-        live_start_index=STREAM_OPTIONS.live_start_index,
+        live_start_index=STREAM_OPTIONS.live_start_index if resolved.get('is_live') else None,
         single_process_av=STREAM_OPTIONS.single_process_av,
         audio_target=audio_target,
         audio_visualizer=STREAM_OPTIONS.audio_visualizer,
@@ -717,12 +740,15 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
             eff_fps = getattr(stream_client._streamer, 'effective_fps', probe.fps or opts.fps)
             source_label = f'{probe.video_codec or "?"} {eff_w}x{eff_h}'
             fps_label = f'{float(eff_fps):.2f}'.rstrip('0').rstrip('.')
-        elif opts.audio_visualizer != 'none':
+        elif probe.has_audio and opts.audio_visualizer != 'none':
             source_label = f'audio-only ({opts.audio_visualizer} {opts.visualizer_width}x{opts.visualizer_height})'
             fps_label = str(opts.visualizer_fps)
-        else:
+        elif probe.has_audio:
             source_label = 'audio-only (256x144 dark)'
             fps_label = '2'
+        else:
+            source_label = 'unknown (probe failed)'
+            fps_label = '?'
         sub_label = ' | Sub: `on`' if active_sub_path else ''
         ar_label = f' | AR: `{opts.aspect_ratio}`' if opts.aspect_ratio else ''
         seek_label = f' | At: `{int(resume_seconds // 60):02d}:{int(resume_seconds % 60):02d}`' if resume_seconds else ''

@@ -392,7 +392,7 @@ class StreamClient(StreamProtocol):
 
     def _attach_rtcp_listener(self, sender: RtpMediaSender) -> None:
         listener = sender.handle_incoming_packet
-        if self._rtcp_listener is listener:
+        if self._rtcp_listener == listener:
             return
         self._detach_rtcp_listener()
         adder = getattr(self._connection, 'add_socket_listener', None)
