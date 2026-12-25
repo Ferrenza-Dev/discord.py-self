@@ -99,7 +99,7 @@ _AUDIO_TCP_RCVBUF = 2 * 1024 * 1024
 _RTCP_SR_INTERVAL_S = 2.0
 _MAX_CATCHUP_S = 0.10
 _AV_START_BARRIER_TIMEOUT_S = 0.50
-_RTX_CACHE_MAX_PACKETS = 512
+_RTX_CACHE_MAX_PACKETS = 1024
 _QUEUE_EOF = object()
 _SLATE_CACHE_LOCK = threading.Lock()
 _SLATE_CACHE: Dict[Tuple[Any, ...], List[bytes]] = {}
@@ -802,6 +802,8 @@ class RtpMediaSender:
             'rtcp_packets_seen': 0,
             'rtcp_decrypt_errors': 0,
             'rtcp_last_pt': 0,
+            'rtcp_last_fmt': 0,
+            'rtcp_nack_other_ssrc': 0,
             'dave_encrypted_video_frames': 0,
             'dave_encrypted_audio_frames': 0,
             'dave_skipped_errors': 0,
@@ -919,7 +921,11 @@ class RtpMediaSender:
                 with self._lock:
                     self.stats['rtcp_pli_received'] += 1
             return
-        if pt != 205 or fmt != 1 or media_ssrc != self._video_ssrc():
+        if pt != 205 or fmt != 1:
+            return
+        if media_ssrc != self._video_ssrc():
+            with self._lock:
+                self.stats['rtcp_nack_other_ssrc'] += 1
             return
         # Generic NACK (RFC 4585): 4-byte media SSRC followed by (PID, BLP) 4-byte entries.
         missing: List[int] = []
@@ -943,9 +949,11 @@ class RtpMediaSender:
         pt = data[1]
         if not (200 <= pt <= 207):
             return
+        first_fmt = data[0] & 0x1F
         with self._lock:
             self.stats['rtcp_packets_seen'] += 1
             self.stats['rtcp_last_pt'] = pt
+            self.stats['rtcp_last_fmt'] = first_fmt
         encryptor = self._get_encryptor()
         if encryptor is None:
             return
@@ -1166,16 +1174,18 @@ class RtpMediaSender:
         packets_sent = 0
         bytes_sent = 0
         total_chunks = len(chunks)
-        # Spread large IDR/frame bursts smoothly across part of the frame slot to reduce router/ISP packet drops.
+        # Spread large IDR/frame bursts smoothly across the frame slot to reduce router/ISP packet drops.
+        group_size = 1 if total_chunks >= 16 else 2
         pace_step_s = 0.0
         pace_next = 0.0
-        if total_chunks >= 8:
-            spread_s = min(0.012, max(0.002, frame_duration_s * 0.45))
-            pace_step_s = spread_s / (total_chunks / 4.0)
+        if total_chunks >= 6:
+            steps = max(1, (total_chunks + group_size - 1) // group_size - 1)
+            spread_s = min(0.018, max(0.003, frame_duration_s * 0.72))
+            pace_step_s = spread_s / steps
             pace_next = time.perf_counter()
 
         for idx, (rtp_payload, is_last) in enumerate(chunks):
-            if pace_step_s > 0.0 and idx > 0 and (idx % 4) == 0:
+            if pace_step_s > 0.0 and idx > 0 and (idx % group_size) == 0:
                 pace_next += pace_step_s
                 while time.perf_counter() < pace_next:
                     pass
@@ -1510,7 +1520,12 @@ class FFmpegMediaStreamer:
             return args
 
         args: List[str] = ['-map', '0:v:0', '-an'] if self.probe_info is None or self.probe_info.has_video else ['-an']
-        gop = max(1, int(round(self.effective_fps * opts.keyframe_interval_seconds)))
+        gop_seconds = (
+            max(opts.keyframe_interval_seconds, 2.0)
+            if self.effective_fps >= 45.0
+            else opts.keyframe_interval_seconds
+        )
+        gop = max(1, int(round(self.effective_fps * gop_seconds)))
 
         if opts.copy_video and opts.codec == 'H264':
             args.extend(['-c:v', 'copy', '-bsf:v', 'h264_mp4toannexb', '-f', 'h264'])

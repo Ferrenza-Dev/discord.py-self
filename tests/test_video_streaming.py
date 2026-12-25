@@ -921,6 +921,13 @@ class VideoStreamingTests(unittest.TestCase):
         hls_cmd = hls._build_common_input_args(is_network=True)
         self.assertNotIn('-ss', hls_cmd)
 
+        # High-FPS streams (>=45fps) use a 2s GOP to halve IDR bursts while 24-30fps stays 1s.
+        self.assertEqual(cmd[cmd.index('-g') + 1], '24')
+        opts_60 = StreamOptions(width=1920, height=1080, fps=60, keyframe_interval_seconds=1.0)
+        s60 = FFmpegMediaStreamer('https://example.com/live.m3u8', sender, opts_60)
+        cmd_60 = s60._build_video_cmd(is_network=True)
+        self.assertEqual(cmd_60[cmd_60.index('-g') + 1], '120')
+
     def test_rtcp_nack_triggers_rfc4588_rtx_retransmission(self) -> None:
         key = list(range(32))
         enc = MediaTransportEncryptor(key, 'aead_xchacha20_poly1305_rtpsize')
@@ -960,6 +967,8 @@ class VideoStreamingTests(unittest.TestCase):
         self.assertEqual(sender.stats['rtcp_packets_seen'], 1)
         self.assertEqual(sender.stats['rtcp_decrypt_errors'], 0)
         self.assertEqual(sender.stats['rtcp_last_pt'], 205)
+        self.assertEqual(sender.stats['rtcp_last_fmt'], 1)
+        self.assertEqual(sender.stats['rtcp_nack_other_ssrc'], 0)
         self.assertEqual(sender.stats['rtcp_nack_received'], 2)
         self.assertEqual(sender.stats['rtx_packets_sent'], 2)
         self.assertEqual(len(sent), 2)
