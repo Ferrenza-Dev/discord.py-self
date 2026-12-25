@@ -1217,13 +1217,13 @@ class RtpMediaSender:
         packets_sent = 0
         bytes_sent = 0
         total_chunks = len(chunks)
-        # Spread large IDR/frame bursts smoothly while releasing the GIL so audio and RTCP stay responsive.
-        group_size = 4
+        # Spread large IDR/frame bursts smoothly across the frame slot while releasing the GIL.
+        group_size = 2
         pace_step_s = 0.0
         pace_next = 0.0
-        if total_chunks >= 8:
+        if total_chunks >= 6:
             steps = max(1, (total_chunks + group_size - 1) // group_size - 1)
-            spread_s = min(0.012, max(0.002, frame_duration_s * 0.50))
+            spread_s = min(0.028, max(0.003, frame_duration_s * 0.70))
             pace_step_s = spread_s / steps
             pace_next = time.perf_counter()
 
@@ -1640,6 +1640,8 @@ class FFmpegMediaStreamer:
 
         target_br, max_br = self._effective_bitrates()
         self.effective_bitrate_kbps, self.effective_max_bitrate_kbps = target_br, max_br
+        # Use a tight ~250ms WebRTC VBV window so IDR keyframes never create 100+ packet UDP spikes.
+        vbv_buf_br = max(400, max_br // 4)
         if opts.codec == 'VP8':
             args.extend(
                 [
@@ -1658,7 +1660,7 @@ class FFmpegMediaStreamer:
                     '-maxrate',
                     f'{max_br}k',
                     '-bufsize',
-                    f'{max_br}k',
+                    f'{vbv_buf_br}k',
                     '-g',
                     str(gop),
                     '-keyint_min',
@@ -1694,7 +1696,7 @@ class FFmpegMediaStreamer:
                     '-maxrate',
                     f'{max_br}k',
                     '-bufsize',
-                    f'{max_br}k',
+                    f'{vbv_buf_br}k',
                     '-g',
                     str(gop),
                     '-keyint_min',

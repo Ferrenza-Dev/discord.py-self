@@ -917,7 +917,7 @@ class VideoStreamingTests(unittest.TestCase):
         streamer = FFmpegMediaStreamer('https://example.com/movie.mp4', sender, opts)
         cmd = streamer._build_video_cmd(is_network=True)
         self.assertEqual(cmd[cmd.index('-ss') + 1], '95.50')
-        self.assertEqual(cmd[cmd.index('-bufsize') + 1], '3500k')
+        self.assertEqual(cmd[cmd.index('-bufsize') + 1], '875k')
 
         hls = FFmpegMediaStreamer('https://example.com/live.m3u8', sender, opts)
         hls_cmd = hls._build_common_input_args(is_network=True)
@@ -994,12 +994,12 @@ class VideoStreamingTests(unittest.TestCase):
 
         sender = RtpMediaSender(object(), codec='H264', fps=60)
         cases = (
-            (854, 480, 30.0, '900k', '1400k'),
-            (1280, 720, 30.0, '1800k', '2600k'),
-            (1920, 1080, 25.0, '2300k', '3200k'),
-            (1920, 1080, 60.0, '3000k', '4000k'),
+            (854, 480, 30.0, '900k', '1400k', '400k'),
+            (1280, 720, 30.0, '1800k', '2600k', '650k'),
+            (1920, 1080, 25.0, '2300k', '3200k', '800k'),
+            (1920, 1080, 60.0, '3000k', '4000k', '1000k'),
         )
-        for w, h, fps, exp_br, exp_max in cases:
+        for w, h, fps, exp_br, exp_max, exp_buf in cases:
             opts = StreamOptions(width=1920, height=1080, fps=60, match_source=True, auto_bitrate=True)
             streamer = FFmpegMediaStreamer('https://example.com/live.m3u8', sender, opts)
             streamer._apply_probe(MediaProbeInfo(has_video=True, has_audio=True, width=w, height=h, fps=fps))
@@ -1009,7 +1009,7 @@ class VideoStreamingTests(unittest.TestCase):
             self.assertEqual(cmd[cmd.index('-bf') + 1], '0')
             self.assertEqual(cmd[cmd.index('-b:v') + 1], exp_br)
             self.assertEqual(cmd[cmd.index('-maxrate') + 1], exp_max)
-            self.assertEqual(cmd[cmd.index('-bufsize') + 1], exp_max)
+            self.assertEqual(cmd[cmd.index('-bufsize') + 1], exp_buf)
 
     def test_playlist_seek_opt_in_and_deferred_streamer_activation(self) -> None:
         sender = RtpMediaSender(object(), codec='H264', fps=25)
