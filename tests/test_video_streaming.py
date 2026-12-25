@@ -149,7 +149,7 @@ class VideoStreamingTests(unittest.TestCase):
         key = list(range(32))
         enc = MediaTransportEncryptor(key, 'aead_xchacha20_poly1305_rtpsize')
         header = struct.pack('>BBHII', 0x90, 0xE5, 42, 90000, 123456) + b'\xbe\xde\x00\x01'
-        payload = b'\x52\x00\x00\x00' + b'video-frame-bytes'
+        payload = b'\x51\x00\x00\x00' + b'video-frame-bytes'
 
         wire1 = enc.encrypt_packet(header, payload)
         wire2 = enc.encrypt_packet(header, payload)

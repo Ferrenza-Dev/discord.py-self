@@ -88,8 +88,8 @@ _RTP_VIDEO_CLOCK_RATE = 90000
 _RTP_AUDIO_CLOCK_RATE = 48000
 _DEFAULT_MTU = 1200
 _VIDEO_EXTENSION_PREAMBLE = b'\xbe\xde\x00\x01'
-# One-byte playout-delay extension (id=5, L=2 -> 3 bytes, min=0, max=0).
-_VIDEO_EXTENSION_PAYLOAD = b'\x52\x00\x00\x00'
+# One-byte header extension (id=5, L=1 -> 2 bytes) padded to 32 bits for Discord rtpsize transport.
+_VIDEO_EXTENSION_PAYLOAD = b'\x51\x00\x00\x00'
 _NETWORK_PREFIXES = ('http://', 'https://', 'rtsp://', 'rtsps://', 'rtmp://', 'rtmps://', 'udp://', 'tcp://')
 _PLAYLIST_URL_RE = re.compile(r'\.(?:m3u8?|mpd)(?:$|[?#])', re.IGNORECASE)
 _VIDEO_QUEUE_MAXSIZE = 150
