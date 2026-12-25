@@ -251,7 +251,7 @@ class StreamOptions:
     before_options: Optional[Sequence[str]] = None
     extra_video_options: Optional[Sequence[str]] = None
     extra_audio_options: Optional[Sequence[str]] = None
-    keyframe_interval_seconds: float = 2.0
+    keyframe_interval_seconds: float = 1.0
     rtcp_sender_reports: bool = True
     mtu: int = _DEFAULT_MTU
     user_agent: Optional[str] = None
@@ -396,6 +396,10 @@ def split_annex_b_nalus(data: bytes) -> List[bytes]:
 
 def _h264_nal_type(nalu: bytes) -> int:
     return nalu[0] & 0x1F
+
+
+def _is_h264_keyframe(frame: bytes) -> bool:
+    return any(_h264_nal_type(nalu) == 5 for nalu in split_annex_b_nalus(frame) if nalu)
 
 
 def _h264_is_first_mb_zero(nalu: bytes) -> bool:
@@ -674,6 +678,8 @@ class RtpMediaSender:
         self._clock_origin_ntp: Optional[float] = None
         self._dave_ready_logged = False
         self._dave_pending_logged = False
+        self._dave_was_pending = False
+        self._awaiting_keyframe = False
 
         self._lock = threading.Lock()
         self.stats: Dict[str, int] = {
@@ -753,22 +759,36 @@ class RtpMediaSender:
             return getter()
         return self.connection.ssrc + 1
 
+    def _is_dave_video_ready(self) -> bool:
+        state = self.connection
+        if state.dave_protocol_version == 0:
+            return True
+        session = state.dave_session
+        if session is None or not state.can_encrypt:
+            self._dave_ready_logged = False
+            self._dave_was_pending = True
+            if not self._dave_pending_logged:
+                self._dave_pending_logged = True
+                _log.info('Waiting for DAVE E2EE session to become ready before sending video frames.')
+            # Skip unencrypted video while DAVE key ratchet is pending.
+            return False
+        self._dave_pending_logged = False
+        if self._dave_was_pending:
+            self._dave_was_pending = False
+            # Wait for the next IDR/keyframe so Discord can decode immediately after DAVE activates.
+            self._awaiting_keyframe = True
+        if not self._dave_ready_logged:
+            self._dave_ready_logged = True
+            _log.info('DAVE E2EE session is ready; sending encrypted %s video frames.', self.codec)
+        return True
+
     def _encrypt_dave_video(self, frame: bytes) -> Optional[bytes]:
         state = self.connection
         if state.dave_protocol_version == 0:
             return frame
         session = state.dave_session
         if session is None or not state.can_encrypt:
-            self._dave_ready_logged = False
-            if not self._dave_pending_logged:
-                self._dave_pending_logged = True
-                _log.info('Waiting for DAVE E2EE session to become ready before sending video frames.')
-            # Skip unencrypted video while DAVE key ratchet is pending.
             return None
-        self._dave_pending_logged = False
-        if not self._dave_ready_logged:
-            self._dave_ready_logged = True
-            _log.info('DAVE E2EE session is ready; sending encrypted %s video frames.', self.codec)
         dave_codec = self._dave_video_codec()
         try:
             encrypted = session.encrypt(davey.MediaType.video, dave_codec, frame)
@@ -874,12 +894,27 @@ class RtpMediaSender:
             frame_ts = self.video_timestamp & 0xFFFFFFFF
         next_ts = (frame_ts + int(round(_RTP_VIDEO_CLOCK_RATE * frame_duration_s))) & 0xFFFFFFFF
 
+        if not self._is_dave_video_ready():
+            self.video_timestamp = next_ts
+            return 0
+
+        active_codec = (getattr(self.connection, 'video_codec', None) or self.codec).upper()
+        if self._awaiting_keyframe:
+            is_key = (
+                (bool(frame) and (frame[0] & 1) == 0)
+                if active_codec == 'VP8'
+                else _is_h264_keyframe(frame)
+            )
+            if not is_key:
+                self.video_timestamp = next_ts
+                return 0
+            self._awaiting_keyframe = False
+
         payload_frame = self._encrypt_dave_video(frame)
         if payload_frame is None:
             self.video_timestamp = next_ts
             return 0
 
-        active_codec = (getattr(self.connection, 'video_codec', None) or self.codec).upper()
         if active_codec == 'VP8':
             chunks = packetize_vp8_frame(payload_frame, self.vp8_picture_id, mtu=self.mtu)
             self.vp8_picture_id = (self.vp8_picture_id + 1) & 0x7FFF
@@ -1359,9 +1394,9 @@ class FFmpegMediaStreamer:
         with self._clock_lock:
             if self._clock_origin_mono is None:
                 now = time.monotonic()
-                self._clock_origin_mono = now
+                # Reuse an active sender clock origin so RTP/NTP stays monotonic across source switches.
+                self._clock_origin_mono = self.sender.start_clock(now)
                 self._epoch_mono = now
-                self.sender.start_clock(now)
             return self._clock_origin_mono
 
     def _pace_to_media_time(self, media_time_s: float) -> float:
@@ -1378,9 +1413,8 @@ class FFmpegMediaStreamer:
         with self._clock_lock:
             if self._clock_origin_mono is None or self._epoch_mono is None:
                 now_init = time.monotonic()
-                self._clock_origin_mono = now_init
+                self._clock_origin_mono = self.sender.start_clock(now_init)
                 self._epoch_mono = now_init
-                self.sender.start_clock(now_init)
             epoch_mono = self._epoch_mono
             origin_mono = self._clock_origin_mono
 

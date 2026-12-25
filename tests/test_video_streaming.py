@@ -600,6 +600,161 @@ class VideoStreamingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             StreamOptions(preview_interval_seconds=0)
 
+    def test_dave_activation_waits_for_keyframe_and_default_gop_is_1s(self) -> None:
+        self.assertEqual(StreamOptions().keyframe_interval_seconds, 1.0)
+        enc = MediaTransportEncryptor(list(range(32)), 'aead_xchacha20_poly1305_rtpsize')
+        sent: list[bytes] = []
+
+        class _FakeDaveSession:
+            def encrypt(self, media_type, codec, frame: bytes) -> bytes:
+                return frame
+
+        class _FakeConn:
+            ssrc = 9000
+            video_codec = 'H264'
+            dave_protocol_version = 1
+            dave_session = _FakeDaveSession()
+            can_encrypt = False
+
+            def get_video_ssrc(self) -> int:
+                return 9001
+
+            def get_transport_encryptor(self) -> MediaTransportEncryptor:
+                return enc
+
+            def send_packet(self, pkt: bytes) -> None:
+                sent.append(pkt)
+
+        conn = _FakeConn()
+        sender = RtpMediaSender(conn, codec='H264', fps=25, rtcp_sender_reports=False)
+        p_frame = b'\x00\x00\x00\x01\x41\x9a\x22\x33'
+        idr = b'\x00\x00\x00\x01\x67\x42\x00\x1f\x00\x00\x00\x01\x68\xce\x3c\x80\x00\x00\x00\x01\x65\x88\x84\x00\x10'
+
+        # While DAVE is pending, nothing goes out.
+        self.assertEqual(sender.send_video_frame(idr, 0.04), 0)
+        # Immediately after DAVE becomes ready, a stray P-frame is dropped until an IDR arrives.
+        conn.can_encrypt = True
+        self.assertEqual(sender.send_video_frame(p_frame, 0.04), 0)
+        self.assertEqual(len(sent), 0)
+        self.assertGreater(sender.send_video_frame(idr, 0.04), 0)
+        self.assertGreater(len(sent), 0)
+
+    def test_sender_reuse_keeps_clock_monotonic_across_switches(self) -> None:
+        sender = RtpMediaSender(object(), codec='H264', fps=25)
+        origin = sender.start_clock(origin_mono=100.0, origin_ntp=3_900_000_000.0)
+        s1 = FFmpegMediaStreamer('https://example.com/a.m3u8', sender)
+        s2 = FFmpegMediaStreamer('https://example.com/b.m3u8', sender)
+        self.assertEqual(s1._wait_start_barrier(is_video=True), origin)
+        self.assertEqual(s2._wait_start_barrier(is_video=True), origin)
+        self.assertGreaterEqual(s2._pace_to_media_time(0.0), s1._pace_to_media_time(0.0))
+
+    def test_stream_client_reuse_preserves_sender_and_updates_preview_after_frame(self) -> None:
+        async def _run() -> None:
+            events: list[tuple[str, object]] = []
+            uploaded: list[bytes] = []
+
+            class _Conn:
+                def __init__(self, ssrc: int) -> None:
+                    self.ssrc = ssrc
+                    self.video_codec = 'H264'
+                    self.dave_protocol_version = 0
+                    self.dave_session = None
+                    self.can_encrypt = True
+                    self.ws = types.SimpleNamespace(
+                        speak=lambda flags: _rec(('speak', flags.value)),
+                        video_state=lambda **kw: _rec(('video_state', kw)),
+                    )
+
+                def is_connected(self) -> bool:
+                    return True
+
+                def get_video_ssrc(self) -> int:
+                    return self.ssrc + 1
+
+                def get_rtx_ssrc(self) -> int:
+                    return self.ssrc + 2
+
+            async def _rec(item: tuple[str, object]) -> None:
+                events.append(item)
+
+            class _FakeStreamer:
+                def __init__(self, source, sender, options, after=None) -> None:
+                    self.source = source
+                    self.sender = sender
+                    self.effective_width = 1280
+                    self.effective_height = 720
+                    self.effective_fps = 25.0
+                    self._after = after
+                    self._running = False
+
+                def probe(self) -> MediaProbeInfo:
+                    return MediaProbeInfo(has_video=True, has_audio=True, width=1280, height=720, fps=25.0)
+
+                def start(self) -> None:
+                    self._running = True
+                    events.append(('start', self.source))
+
+                def stop(self) -> None:
+                    self._running = False
+                    events.append(('stop', self.source))
+                    if self._after is not None:
+                        self._after(None)
+
+                def is_running(self) -> bool:
+                    return self._running
+
+                def wait_for_keyframe(self, timeout: float = 10.0) -> bool:
+                    return True
+
+                def capture_preview_jpeg(self) -> bytes:
+                    return b'\xff\xd8\xff\xe0ok\xff\xd9'
+
+            async def _upload(img: bytes) -> None:
+                uploaded.append(img)
+
+            sc = StreamClient.__new__(StreamClient)
+            sc.voice_client = types.SimpleNamespace(is_connected=lambda: True)  # type: ignore[assignment]
+            sc.loop = asyncio.get_running_loop()
+            sc._preferred_codec = 'H264'
+            sc._connection = _Conn(4000)  # type: ignore[assignment]
+            sc.stream = types.SimpleNamespace(is_owner=lambda: True, create_preview=_upload)  # type: ignore[assignment]
+            sc._streamer = None
+            sc._sender = None
+            sc._preview_task = None
+            sc._video_enabled = False
+            sc._audio_target = 'stream'
+
+            import discord.stream_client as sc_mod
+
+            orig = sc_mod.FFmpegMediaStreamer
+            sc_mod.FFmpegMediaStreamer = _FakeStreamer  # type: ignore[assignment]
+            try:
+                await sc.play('https://example.com/1.m3u8', options=StreamOptions(stream_preview=True))
+                first_sender = sc._sender
+                assert first_sender is not None
+                await asyncio.sleep(0.05)
+                # Preview must wait until at least one video frame has actually been sent.
+                self.assertEqual(len(uploaded), 0)
+                first_sender.stats['video_frames_sent'] = 1
+                await asyncio.sleep(0.25)
+                self.assertEqual(len(uploaded), 1)
+
+                # Switching source reuses the same sender and ignores the old streamer's after-callback.
+                await sc.play('https://example.com/2.m3u8', options=StreamOptions(stream_preview=True))
+                self.assertIs(sc._sender, first_sender)
+                self.assertTrue(first_sender._awaiting_keyframe)
+                await asyncio.sleep(0.05)
+                self.assertEqual(len(uploaded), 1)
+                first_sender.stats['video_frames_sent'] = 2
+                await asyncio.sleep(0.25)
+                self.assertEqual(len(uploaded), 2)
+                self.assertFalse(any(k == 'speak' and v == 0 for k, v in events))
+                sc._cancel_preview_task()
+            finally:
+                sc_mod.FFmpegMediaStreamer = orig  # type: ignore[assignment]
+
+        asyncio.run(_run())
+
 
 if __name__ == '__main__':
     unittest.main()

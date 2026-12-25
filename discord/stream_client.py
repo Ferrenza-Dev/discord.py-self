@@ -391,14 +391,13 @@ class StreamClient(StreamProtocol):
         options: Optional[StreamOptions] = None,
         after: Optional[Callable[[Optional[Exception]], Any]] = None,
     ) -> MediaProbeInfo:
-        """Start streaming a media URL or file over this Go Live stream."""
+        """Start or seamlessly replace the media source on this Go Live stream."""
         if not self.is_connected():
             raise ClientException('Stream client is not connected.')
-        if self.is_playing():
-            self.stop()
 
         opts = options or StreamOptions(codec=self._preferred_codec)
         self._preferred_codec = opts.codec
+        old_target = self._audio_target
         audio_target = opts.audio_target
         audio_connection: Any = self._connection
         audio_speaking_flag = SpeakingFlags(soundshare=True).value
@@ -411,34 +410,64 @@ class StreamClient(StreamProtocol):
             audio_connection = vc._connection  # type: ignore[attr-defined]
             audio_speaking_flag = SpeakingFlags(voice=True).value
 
+        # Swap out any active FFmpeg streamer without tearing down the Go Live RTC/DAVE session.
+        self._stop_active_streamer()
+        if self._sender is not None and old_target != audio_target:
+            try:
+                await self._set_audio_speaking(False, old_target)
+            except Exception:
+                pass
+
         if self._connection.video_codec and self._connection.video_codec.upper() != opts.codec:
             await self._connection.ws.session_update(self.codecs)
 
-        sender = RtpMediaSender(
-            self._connection,
-            codec=opts.codec,
-            fps=opts.fps,
-            mtu=opts.mtu,
-            speaking_flag=SpeakingFlags(soundshare=True).value,
-            rtcp_sender_reports=opts.rtcp_sender_reports,
-            audio_connection=audio_connection,
-            audio_speaking_flag=audio_speaking_flag,
-        )
-        if audio_target == 'mic':
-            sender.audio_seq = getattr(self.voice_client, 'sequence', 0)
-        self._sender = sender
+        sender = self._sender
+        if sender is None:
+            sender = RtpMediaSender(
+                self._connection,
+                codec=opts.codec,
+                fps=opts.fps,
+                mtu=opts.mtu,
+                speaking_flag=SpeakingFlags(soundshare=True).value,
+                rtcp_sender_reports=opts.rtcp_sender_reports,
+                audio_connection=audio_connection,
+                audio_speaking_flag=audio_speaking_flag,
+            )
+            if audio_target == 'mic':
+                sender.audio_seq = getattr(self.voice_client, 'sequence', 0)
+            self._sender = sender
+        else:
+            sender.codec = opts.codec
+            sender.mtu = opts.mtu
+            sender.rtcp_sender_reports = opts.rtcp_sender_reports
+            if sender.audio_connection is not audio_connection or sender.audio_speaking_flag != audio_speaking_flag:
+                sender.audio_connection = audio_connection
+                sender.audio_speaking_flag = audio_speaking_flag
+                sender._audio_encryptor = None
+                sender._audio_encryptor_key = None
+                sender._last_audio_sr_mono = None
+                if audio_target == 'mic':
+                    sender.audio_seq = getattr(self.voice_client, 'sequence', 0)
+            # Require a fresh keyframe on the new source before forwarding frames.
+            sender._awaiting_keyframe = True
         self._audio_target = audio_target
 
+        streamer_ref: Optional[FFmpegMediaStreamer] = None
+
         def _wrapped_after(error: Optional[Exception]) -> None:
+            if streamer_ref is not None and self._streamer is not streamer_ref:
+                return
             if self.loop.is_running() and not self.loop.is_closed():
                 asyncio.run_coroutine_threadsafe(self._clear_media_state(audio_target), self.loop)
             if after is not None:
                 after(error)
 
         streamer = FFmpegMediaStreamer(source, sender, opts, after=_wrapped_after)
+        streamer_ref = streamer
         self._streamer = streamer
         probe = await self.loop.run_in_executor(None, streamer.probe)
         sender.fps = max(1, int(round(streamer.effective_fps)))
+        baseline_frames = sender.stats['video_frames_sent']
         await self.set_video_attributes(
             True,
             width=streamer.effective_width,
@@ -447,12 +476,14 @@ class StreamClient(StreamProtocol):
             max_bitrate_bps=opts.max_bitrate_kbps * 1000,
         )
         await self.loop.run_in_executor(None, streamer.start)
-        if (probe.has_audio or bool(opts.audio_source)) and opts.include_audio:
-            await self._set_audio_speaking(True, audio_target)
+        has_audio = (probe.has_audio or bool(opts.audio_source)) and opts.include_audio
+        await self._set_audio_speaking(has_audio, audio_target)
         if opts.stream_preview and opts.codec == 'H264' and self.stream.is_owner():
             self._cancel_preview_task()
             interval_s = max(15.0, float(opts.preview_interval_seconds))
-            self._preview_task = self.loop.create_task(self._preview_loop(streamer, interval_s))
+            self._preview_task = self.loop.create_task(
+                self._preview_loop(streamer, sender, interval_s, baseline_frames=baseline_frames)
+            )
         return probe
 
     def _cancel_preview_task(self) -> None:
@@ -461,11 +492,30 @@ class StreamClient(StreamProtocol):
         if task is not None and not task.done():
             task.cancel()
 
-    async def _preview_loop(self, streamer: FFmpegMediaStreamer, interval_s: float) -> None:
+    def _stop_active_streamer(self) -> None:
+        self._cancel_preview_task()
+        streamer = self._streamer
+        self._streamer = None
+        if streamer is not None:
+            streamer.stop()
+
+    async def _preview_loop(
+        self,
+        streamer: FFmpegMediaStreamer,
+        sender: RtpMediaSender,
+        interval_s: float,
+        *,
+        baseline_frames: int = 0,
+    ) -> None:
         try:
             ready = await self.loop.run_in_executor(None, streamer.wait_for_keyframe, 10.0)
             if not ready:
                 return
+            # Defer the first preview upload until DAVE is active and live frames are flowing.
+            while self._streamer is streamer and streamer.is_running() and self.is_connected():
+                if sender.stats['video_frames_sent'] > baseline_frames:
+                    break
+                await asyncio.sleep(0.15)
             first = True
             while self._streamer is streamer and streamer.is_running() and self.is_connected():
                 if not first:
@@ -524,11 +574,7 @@ class StreamClient(StreamProtocol):
             self._streamer.resume()
 
     def stop(self) -> None:
-        self._cancel_preview_task()
-        streamer = self._streamer
-        self._streamer = None
-        if streamer is not None:
-            streamer.stop()
+        self._stop_active_streamer()
         if self._video_enabled and self.is_connected() and self.loop.is_running() and not self.loop.is_closed():
             asyncio.run_coroutine_threadsafe(self._clear_media_state(self._audio_target), self.loop)
             self._video_enabled = False

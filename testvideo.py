@@ -82,7 +82,7 @@ STREAM_OPTIONS = discord.StreamOptions(
     codec='H264',
     hardware_acceleration=False,
     include_audio=True,
-    keyframe_interval_seconds=2.0,
+    keyframe_interval_seconds=1.0,
     user_agent=DEFAULT_USER_AGENT,
     match_source=True,
     live_start_index=-2,
@@ -293,18 +293,21 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
     if vc is None:
         return
 
-    existing = active_streams.pop(ctx.guild.id, None)
-    if existing is not None:
-        try:
-            await existing.disconnect(force=True)
-        except Exception:
-            pass
-
     status_msg = await ctx.send(f'Preparing Go Live stream (`{audio_target}`): `{resolved_target}`')
     try:
         video_url, label, opts, via_ytdlp = await _prepare_stream(resolved_target, audio_target=audio_target)
-        stream_client: discord.StreamClient = await vc.create_stream(cls=discord.StreamClient)
-        active_streams[ctx.guild.id] = stream_client
+        existing = active_streams.get(ctx.guild.id)
+        if existing is not None and existing.is_connected() and existing.voice_client is vc:
+            stream_client = existing
+        else:
+            if existing is not None:
+                active_streams.pop(ctx.guild.id, None)
+                try:
+                    await existing.disconnect(force=True)
+                except Exception:
+                    pass
+            stream_client = await vc.create_stream(cls=discord.StreamClient)
+            active_streams[ctx.guild.id] = stream_client
 
         def _after(error: Exception | None) -> None:
             if error:
