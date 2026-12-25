@@ -1,0 +1,303 @@
+"""
+The MIT License (MIT)
+
+Copyright (c) 2021-present Dolfies and contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the "Software"),
+to deal in the Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, sublicense,
+and/or sell copies of the Software, and to permit persons to whom the
+Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import struct
+import types
+import unittest
+
+import nacl.secret  # type: ignore
+
+from discord.gateway import DiscordVoiceWebSocket
+from discord.stream_client import StreamClient, StreamConnectionState
+from discord.video_player import (
+    FFmpegMediaStreamer,
+    H264AccessUnitReader,
+    MediaTransportEncryptor,
+    RtpMediaSender,
+    StreamOptions,
+    default_media_codecs,
+    iter_ivf_frames,
+    packetize_h264_nalus,
+    packetize_vp8_frame,
+    split_annex_b_nalus,
+)
+from discord.voice_media import VoiceCodec
+from discord.voice_state import VoiceConnectionState
+
+
+class VideoStreamingTests(unittest.TestCase):
+    def test_split_annex_b_nalus_mixed_start_codes(self) -> None:
+        sps = b'\x67\x42\x00\x1f'
+        pps = b'\x68\xce\x3c\x80'
+        idr = b'\x65\x88\x84\x00\x10'
+        bitstream = b'\x00\x00\x00\x01' + sps + b'\x00\x00\x01' + pps + b'\x00\x00\x00\x01' + idr
+        self.assertEqual(split_annex_b_nalus(bitstream), [sps, pps, idr])
+
+    def test_h264_access_unit_reader_groups_sps_pps_with_idr(self) -> None:
+        aud = b'\x09\xf0'
+        sps = b'\x67\x42\x00\x1f'
+        pps = b'\x68\xce\x3c\x80'
+        idr = b'\x65\x88\x84\x00\x11'
+        p_frame = b'\x41\x9a\x22\x33'
+        stream = io.BytesIO(
+            b'\x00\x00\x00\x01'
+            + aud
+            + b'\x00\x00\x00\x01'
+            + sps
+            + b'\x00\x00\x00\x01'
+            + pps
+            + b'\x00\x00\x00\x01'
+            + idr
+            + b'\x00\x00\x00\x01'
+            + aud
+            + b'\x00\x00\x00\x01'
+            + p_frame
+        )
+        frames = list(H264AccessUnitReader(stream, read_size=13))
+        self.assertEqual(len(frames), 2)
+        self.assertEqual(split_annex_b_nalus(frames[0]), [sps, pps, idr])
+        self.assertEqual(split_annex_b_nalus(frames[1]), [p_frame])
+
+    def test_h264_access_unit_reader_without_aud(self) -> None:
+        sps = b'\x67\x42\x00\x1f'
+        pps = b'\x68\xce\x3c\x80'
+        idr = b'\x65\x88\x84\x00\x11'
+        p_frame = b'\x41\x9a\x22\x33'
+        stream = io.BytesIO(
+            b'\x00\x00\x00\x01'
+            + sps
+            + b'\x00\x00\x00\x01'
+            + pps
+            + b'\x00\x00\x00\x01'
+            + idr
+            + b'\x00\x00\x00\x01'
+            + p_frame
+        )
+        frames = list(H264AccessUnitReader(stream, read_size=16))
+        self.assertEqual(len(frames), 2)
+        self.assertEqual(split_annex_b_nalus(frames[0]), [sps, pps, idr])
+        self.assertEqual(split_annex_b_nalus(frames[1]), [p_frame])
+
+    def test_packetize_h264_single_and_fua(self) -> None:
+        sps = b'\x67\x42\x00\x1f'
+        big_idr = bytes([0x65]) + bytes(range(256)) * 11
+        packets = packetize_h264_nalus([b'\x09\xf0', sps, big_idr], mtu=1200)
+        self.assertGreaterEqual(len(packets), 4)
+        self.assertEqual(packets[0], (sps, False))
+
+        fu_packets = packets[1:]
+        self.assertEqual(fu_packets[0][0][0] & 0x1F, 28)
+        self.assertTrue(fu_packets[0][0][1] & 0x80)
+        self.assertFalse(fu_packets[0][1])
+        self.assertTrue(fu_packets[-1][0][1] & 0x40)
+        self.assertTrue(fu_packets[-1][1])
+
+        reassembled = bytes([big_idr[0]]) + b''.join(p[2:] for p, _ in fu_packets)
+        self.assertEqual(reassembled, big_idr)
+
+    def test_ivf_and_vp8_packetizer(self) -> None:
+        header = b'DKIF' + struct.pack('<HHIHHIIII', 0, 32, 0x30385056, 640, 360, 30, 1, 2, 0)
+        f1 = b'\x10' * 100
+        f2 = b'\x20' * 2500
+        buf = io.BytesIO(
+            header
+            + struct.pack('<IQ', len(f1), 0)
+            + f1
+            + struct.pack('<IQ', len(f2), 1)
+            + f2
+        )
+        frames = list(iter_ivf_frames(buf))
+        self.assertEqual(frames, [(f1, 0), (f2, 1)])
+
+        packets = packetize_vp8_frame(f2, picture_id=0x1234, mtu=1200)
+        self.assertEqual(len(packets), 3)
+        self.assertEqual(packets[0][0][0], 0x90)
+        self.assertEqual(packets[0][0][1], 0x80)
+        self.assertEqual(packets[0][0][2:4], bytes((0x92, 0x34)))
+        self.assertFalse(packets[0][1])
+        self.assertEqual(packets[-1][0][0], 0x80)
+        self.assertTrue(packets[-1][1])
+        self.assertEqual(b''.join(p[4:] for p, _ in packets), f2)
+
+    def test_transport_encryptor_rtpsize_roundtrip(self) -> None:
+        key = list(range(32))
+        enc = MediaTransportEncryptor(key, 'aead_xchacha20_poly1305_rtpsize')
+        header = struct.pack('>BBHII', 0x90, 0xE5, 42, 90000, 123456) + b'\xbe\xde\x00\x01'
+        payload = b'\x51\x00\x00\x00' + b'video-frame-bytes'
+
+        wire1 = enc.encrypt_packet(header, payload)
+        wire2 = enc.encrypt_packet(header, payload)
+        self.assertNotEqual(wire1[-4:], wire2[-4:])
+        self.assertEqual(wire1[: len(header)], header)
+
+        nonce_suffix = wire1[-4:]
+        ciphertext = wire1[len(header) : -4]
+        nonce = nonce_suffix + b'\x00' * 20
+        box = nacl.secret.Aead(bytes(key))
+        decrypted = box.decrypt(ciphertext, header, nonce)
+        self.assertEqual(decrypted, payload)
+
+    def test_default_media_codecs_and_options(self) -> None:
+        codecs = default_media_codecs('h.264', include_fallbacks=True)
+        self.assertEqual(codecs[0], VoiceCodec.opus(priority=1000, payload_type=120))
+        self.assertEqual(codecs[1].name, 'H264')
+        self.assertEqual(codecs[1].payload_type, 101)
+        self.assertEqual(codecs[2].name, 'VP8')
+        opts = StreamOptions(codec='vp8', bitrate_kbps=1500, max_bitrate_kbps=1000)
+        self.assertEqual(opts.codec, 'VP8')
+        self.assertEqual(opts.max_bitrate_kbps, 1500)
+
+    def test_stream_connection_state_dave_group_id(self) -> None:
+        fake_stream = types.SimpleNamespace(
+            key='guild:1:2:3',
+            rtc_server_id=123456789012345678,
+            rtc_channel_id=234567890123456789,
+        )
+        fake_vc = types.SimpleNamespace(session_id='sess-abc', channel=types.SimpleNamespace(id=999))
+        fake_client = types.SimpleNamespace(
+            voice_client=fake_vc,
+            channel=types.SimpleNamespace(id=999),
+            guild=None,
+            user=types.SimpleNamespace(id=111),
+            supported_modes=StreamClient.supported_modes,
+            video_streams=(),
+            codecs=(),
+            loop=None,
+            stop=lambda: None,
+            cleanup=lambda: None,
+        )
+        scs = StreamConnectionState(fake_client, fake_stream)  # type: ignore[arg-type]
+        try:
+            self.assertEqual(scs.server_id, 123456789012345678)
+            self.assertEqual(scs.channel_id, 234567890123456789)
+            self.assertEqual(scs.dave_group_id, 123456789012345677)
+        finally:
+            scs._stop_socket_reader()
+
+    def test_ffmpeg_omits_reconnect_for_hls_playlists(self) -> None:
+        dummy_sender = RtpMediaSender(object(), codec='H264', fps=25)
+        hls = FFmpegMediaStreamer('https://example.com/live/cam.m3u8?token=abc', dummy_sender)
+        hls_args = hls._build_common_input_args(is_network=True)
+        self.assertNotIn('-reconnect', hls_args)
+        self.assertNotIn('-reconnect_streamed', hls_args)
+
+        direct = FFmpegMediaStreamer('https://example.com/live/stream.ts', dummy_sender)
+        direct_args = direct._build_common_input_args(is_network=True)
+        self.assertIn('-reconnect', direct_args)
+        self.assertIn('-reconnect_streamed', direct_args)
+
+    def test_ffmpeg_separate_audio_source(self) -> None:
+        opts = StreamOptions(audio_source='https://example.com/audio/live.m3u8', codec='H264', fps=25)
+        sender = RtpMediaSender(object(), codec='H264', fps=25)
+        streamer = FFmpegMediaStreamer('https://example.com/video/stream.ts', sender, opts)
+        video_args = streamer._build_video_cmd(is_network=True)
+        audio_args = streamer._build_audio_cmd(is_network=True, source=opts.audio_source)
+        self.assertIn('-reconnect', video_args)
+        self.assertNotIn('-reconnect', audio_args)
+        self.assertIn('https://example.com/audio/live.m3u8', audio_args)
+
+    def test_dave_transition_compatibility(self) -> None:
+        class _FakeDave02:
+            def __init__(self) -> None:
+                self.ready = True
+                self.can_encrypt = False
+                self.calls: list[tuple[object, ...]] = []
+                self.ignore_commit = False
+
+            def process_commit(self, data: bytes) -> bool:
+                self.calls.append(('process_commit', data))
+                return not self.ignore_commit
+
+            def process_welcome(self, data: bytes) -> None:
+                self.calls.append(('process_welcome', data))
+
+            def prepare_transition(self, tid: int, ver: int) -> None:
+                self.calls.append(('prepare_transition', tid, ver))
+                if tid == 0:
+                    self.can_encrypt = True
+
+            def execute_transition(self, tid: int) -> bool:
+                self.calls.append(('execute_transition', tid))
+                self.can_encrypt = True
+                return True
+
+        async def _run() -> None:
+            sess = _FakeDave02()
+            sent_ready: list[int] = []
+
+            class _FakeState:
+                dave_session: object = sess
+                dave_protocol_version = 1
+                dave_pending_transitions: dict[int, int] = {}
+                dave_downgraded = False
+
+                async def _execute_transition(self, tid: int) -> None:
+                    return await VoiceConnectionState._execute_transition(self, tid)  # type: ignore[arg-type]
+
+                async def _recover_from_invalid_commit(self, tid: int) -> None:
+                    raise AssertionError(f'Unexpected recover for transition {tid}')
+
+            ws = DiscordVoiceWebSocket.__new__(DiscordVoiceWebSocket)
+            ws._connection = _FakeState()  # type: ignore[assignment]
+            ws._hook = lambda *a, **kw: asyncio.sleep(0)
+
+            async def _send_tr(tid: int) -> None:
+                sent_ready.append(tid)
+
+            ws.send_transition_ready = _send_tr  # type: ignore[method-assign]
+
+            self.assertFalse(VoiceConnectionState.can_encrypt.fget(ws._connection))  # type: ignore[arg-type]
+            await ws.received_binary_message(struct.pack('>HBH', 1, ws.MLS_ANNOUNCE_COMMIT_TRANSITION, 7) + b'abc')
+            self.assertIn(('prepare_transition', 7, 1), sess.calls)
+            self.assertEqual(sent_ready, [7])
+            self.assertFalse(VoiceConnectionState.can_encrypt.fget(ws._connection))  # type: ignore[arg-type]
+
+            await ws.received_message({'op': ws.DAVE_EXECUTE_TRANSITION, 'd': {'transition_id': 7}})
+            self.assertIn(('execute_transition', 7), sess.calls)
+            self.assertTrue(VoiceConnectionState.can_encrypt.fget(ws._connection))  # type: ignore[arg-type]
+
+            sent_ready.clear()
+            sess.calls.clear()
+            sess.ignore_commit = True
+            await ws.received_binary_message(struct.pack('>HBH', 2, ws.MLS_ANNOUNCE_COMMIT_TRANSITION, 9) + b'xyz')
+            self.assertEqual(sess.calls, [('process_commit', b'xyz')])
+            self.assertEqual(sent_ready, [])
+
+            sess.calls.clear()
+            await ws.received_binary_message(struct.pack('>HBH', 3, ws.MLS_WELCOME, 0) + b'w')
+            self.assertEqual(sess.calls, [('process_welcome', b'w'), ('prepare_transition', 0, 1)])
+            self.assertEqual(sent_ready, [])
+
+            ws._connection.dave_session = types.SimpleNamespace(ready=True)  # type: ignore[assignment]
+            self.assertTrue(VoiceConnectionState.can_encrypt.fget(ws._connection))  # type: ignore[arg-type]
+
+        asyncio.run(_run())
+
+
+if __name__ == '__main__':
+    unittest.main()

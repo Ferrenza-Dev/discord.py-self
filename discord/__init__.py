@@ -85,6 +85,8 @@ from .tracking import *
 from .tutorial import *
 from .user import *
 from .stream import *
+from .stream_client import *
+from .video_player import MediaProbeInfo as MediaProbeInfo, StreamOptions as StreamOptions
 from .voice_client import *
 from .webhook import *
 from .welcome_screen import *

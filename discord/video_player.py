@@ -1,0 +1,1188 @@
+"""
+The MIT License (MIT)
+
+Copyright (c) 2021-present Dolfies and contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the "Software"),
+to deal in the Software without restriction, including without limitation
+the rights to use, copy, modify, merge, publish, distribute, sublicense,
+and/or sell copies of the Software, and to permit persons to whom the
+Software is furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS
+OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import struct
+import subprocess
+import threading
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Any, BinaryIO, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, TYPE_CHECKING
+
+from . import opus
+from .voice_media import (
+    RTP_AUDIO_LEVEL_SILENCE,
+    VoiceCodec,
+    _audio_level_from_pcm,
+    _audio_rtp_extension_payload,
+    _rtp_header_with_one_byte_extensions,
+)
+
+if TYPE_CHECKING:
+    from .types.voice import TransportEncryptionModes
+
+try:
+    import nacl.secret  # type: ignore
+    import nacl.utils  # type: ignore
+
+    has_nacl = True
+except ImportError:
+    has_nacl = False
+
+try:
+    import davey  # type: ignore
+
+    has_dave = True
+except ImportError:
+    has_dave = False
+
+__all__ = (
+    'StreamOptions',
+    'MediaProbeInfo',
+    'probe_media',
+    'default_media_codecs',
+    'split_annex_b_nalus',
+    'H264AccessUnitReader',
+    'packetize_h264_nalus',
+    'iter_ivf_frames',
+    'packetize_vp8_frame',
+    'MediaTransportEncryptor',
+    'RtpMediaSender',
+    'FFmpegMediaStreamer',
+)
+
+_log = logging.getLogger(__name__)
+
+_NTP_EPOCH_OFFSET = 2208988800
+_RTP_VIDEO_CLOCK_RATE = 90000
+_RTP_AUDIO_CLOCK_RATE = 48000
+_DEFAULT_MTU = 1200
+_VIDEO_EXTENSION_PREAMBLE = b'\xbe\xde\x00\x01'
+# One-byte playout-delay extension (id=5, len=2 bytes, min=0, max=0) padded to 32 bits.
+_VIDEO_EXTENSION_PAYLOAD = b'\x51\x00\x00\x00'
+_NETWORK_PREFIXES = ('http://', 'https://', 'rtsp://', 'rtsps://', 'rtmp://', 'rtmps://', 'udp://', 'tcp://')
+_PLAYLIST_URL_RE = re.compile(r'\.(?:m3u8?|mpd)(?:$|[?#])', re.IGNORECASE)
+
+VIDEO_CODEC_PROFILES: Dict[str, Tuple[int, int]] = {
+    'H264': (101, 102),
+    'H265': (103, 104),
+    'VP8': (105, 106),
+    'VP9': (107, 108),
+    'AV1': (109, 110),
+}
+
+_SUPPORTED_VIDEO_CODECS = ('H264', 'VP8')
+
+
+def normalize_video_codec(codec: str) -> str:
+    """Normalize a video codec name to ``H264`` or ``VP8``."""
+    upper = codec.strip().upper().replace('.', '')
+    if upper in ('H264', 'AVC', 'X264'):
+        return 'H264'
+    if upper == 'VP8':
+        return 'VP8'
+    raise ValueError(f'Unsupported video codec {codec!r}; expected one of: {", ".join(_SUPPORTED_VIDEO_CODECS)}')
+
+
+def default_media_codecs(preferred: str = 'H264', *, include_fallbacks: bool = False) -> Tuple[VoiceCodec, ...]:
+    """Return the Opus and video :class:`VoiceCodec` descriptors to advertise."""
+    norm = normalize_video_codec(preferred)
+    pt, rtx_pt = VIDEO_CODEC_PROFILES[norm]
+    codecs: List[VoiceCodec] = [
+        VoiceCodec.opus(priority=1000, payload_type=120),
+        VoiceCodec.video(norm, priority=1000, payload_type=pt, rtx_payload_type=rtx_pt, encode=True, decode=True),
+    ]
+    if include_fallbacks:
+        priority = 2000
+        for name in _SUPPORTED_VIDEO_CODECS:
+            if name == norm:
+                continue
+            f_pt, f_rtx = VIDEO_CODEC_PROFILES[name]
+            codecs.append(
+                VoiceCodec.video(
+                    name,
+                    priority=priority,
+                    payload_type=f_pt,
+                    rtx_payload_type=f_rtx,
+                    encode=True,
+                    decode=True,
+                )
+            )
+            priority += 1000
+    return tuple(codecs)
+
+
+def _ensure_opus_loaded() -> bool:
+    if opus.is_loaded():
+        return True
+    try:
+        if opus._load_default() and opus.is_loaded():
+            return True
+    except Exception:
+        pass
+    for name in ('opus', 'libopus.so.0', 'libopus.so', 'libopus-0.dll', 'libopus.0.dylib'):
+        try:
+            opus.load_opus(name)
+            if opus.is_loaded():
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _is_network_source(source: str) -> bool:
+    lower = source.lower()
+    return lower.startswith(_NETWORK_PREFIXES)
+
+
+def _parse_fps(raw: Optional[str]) -> Optional[float]:
+    if not raw or raw in ('0/0', 'N/A'):
+        return None
+    if '/' in raw:
+        num_s, den_s = raw.split('/', 1)
+        try:
+            num = float(num_s)
+            den = float(den_s)
+            if den > 0 and num > 0:
+                return num / den
+        except ValueError:
+            return None
+    try:
+        val = float(raw)
+        return val if val > 0 else None
+    except ValueError:
+        return None
+
+
+@dataclass
+class StreamOptions:
+    """Configuration for FFmpeg video/audio encoding and RTP streaming."""
+
+    width: int = 1280
+    height: int = 720
+    fps: int = 30
+    bitrate_kbps: int = 1500
+    max_bitrate_kbps: int = 2500
+    codec: str = 'H264'
+    hardware_acceleration: bool = False
+    include_audio: bool = True
+    audio_bitrate_kbps: int = 128
+    copy_video: bool = False
+    ffmpeg_executable: str = 'ffmpeg'
+    ffprobe_executable: str = 'ffprobe'
+    before_options: Optional[Sequence[str]] = None
+    extra_video_options: Optional[Sequence[str]] = None
+    extra_audio_options: Optional[Sequence[str]] = None
+    keyframe_interval_seconds: float = 2.0
+    rtcp_sender_reports: bool = True
+    mtu: int = _DEFAULT_MTU
+    user_agent: Optional[str] = None
+    audio_source: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        self.codec = normalize_video_codec(self.codec)
+        if self.width <= 0 or self.height <= 0:
+            raise ValueError('width and height must be positive integers')
+        if self.fps <= 0:
+            raise ValueError('fps must be a positive integer')
+        if self.bitrate_kbps <= 0 or self.max_bitrate_kbps <= 0:
+            raise ValueError('bitrate_kbps and max_bitrate_kbps must be positive integers')
+        if self.max_bitrate_kbps < self.bitrate_kbps:
+            self.max_bitrate_kbps = self.bitrate_kbps
+        if self.mtu < 500 or self.mtu > 1400:
+            raise ValueError('mtu must be between 500 and 1400 bytes')
+
+
+@dataclass
+class MediaProbeInfo:
+    """Summary returned by :func:`probe_media`."""
+
+    has_video: bool = False
+    has_audio: bool = False
+    video_codec: Optional[str] = None
+    audio_codec: Optional[str] = None
+    width: Optional[int] = None
+    height: Optional[int] = None
+    fps: Optional[float] = None
+    raw_streams: List[Dict[str, Any]] = field(default_factory=list)
+
+
+def probe_media(
+    source: str,
+    *,
+    ffprobe_executable: str = 'ffprobe',
+    timeout: float = 15.0,
+    user_agent: Optional[str] = None,
+) -> MediaProbeInfo:
+    """Inspect a file path or URL using ``ffprobe``."""
+    cmd = [ffprobe_executable, '-v', 'error', '-show_entries', 'stream=codec_type,codec_name,width,height,r_frame_rate']
+    if _is_network_source(source):
+        cmd.extend(['-rw_timeout', str(int(timeout * 1_000_000))])
+        if user_agent:
+            cmd.extend(['-user_agent', user_agent])
+    cmd.extend(['-of', 'json', source])
+
+    info = MediaProbeInfo()
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, check=False)
+    except (OSError, subprocess.SubprocessError) as exc:
+        _log.warning('ffprobe failed for %s: %s', source, exc)
+        return info
+
+    if proc.returncode != 0 or not proc.stdout:
+        err = proc.stderr.decode('utf-8', 'replace').strip()
+        _log.warning('ffprobe returned %s for %s: %s', proc.returncode, source, err)
+        return info
+
+    try:
+        parsed = json.loads(proc.stdout.decode('utf-8', 'replace'))
+    except json.JSONDecodeError as exc:
+        _log.warning('Failed to parse ffprobe output for %s: %s', source, exc)
+        return info
+
+    streams = parsed.get('streams') or []
+    info.raw_streams = streams
+    for stream in streams:
+        codec_type = stream.get('codec_type')
+        if codec_type == 'video' and not info.has_video:
+            info.has_video = True
+            info.video_codec = stream.get('codec_name')
+            info.width = stream.get('width')
+            info.height = stream.get('height')
+            info.fps = _parse_fps(stream.get('r_frame_rate'))
+        elif codec_type == 'audio' and not info.has_audio:
+            info.has_audio = True
+            info.audio_codec = stream.get('codec_name')
+
+    return info
+
+
+def _find_next_start_code(buf: bytes, start: int = 0) -> Tuple[int, int]:
+    """Return ``(index, start_code_length)`` for the next Annex-B start code, or ``(-1, 0)``."""
+    length = len(buf)
+    pos = start
+    while pos <= length - 3:
+        idx = buf.find(b'\x00\x00', pos)
+        if idx == -1 or idx > length - 3:
+            return -1, 0
+        if buf[idx + 2] == 1:
+            return idx, 3
+        if idx <= length - 4 and buf[idx + 2] == 0 and buf[idx + 3] == 1:
+            return idx, 4
+        pos = idx + 1
+    return -1, 0
+
+
+def split_annex_b_nalus(data: bytes) -> List[bytes]:
+    """Split an Annex-B H.264 bitstream into individual NAL units (without start codes)."""
+    nalus: List[bytes] = []
+    pos, sc_len = _find_next_start_code(data, 0)
+    if pos == -1:
+        return [data] if data else []
+
+    while pos != -1:
+        nal_start = pos + sc_len
+        next_pos, next_sc_len = _find_next_start_code(data, nal_start)
+        if next_pos == -1:
+            nalu = data[nal_start:]
+        else:
+            nalu = data[nal_start:next_pos]
+        if nalu:
+            nalus.append(nalu)
+        pos, sc_len = next_pos, next_sc_len
+
+    return nalus
+
+
+def _h264_nal_type(nalu: bytes) -> int:
+    return nalu[0] & 0x1F
+
+
+def _h264_is_first_mb_zero(nalu: bytes) -> bool:
+    """Return True if the slice header's Exp-Golomb ``first_mb_in_slice`` is 0."""
+    if len(nalu) < 2:
+        return False
+    return (nalu[1] & 0x80) != 0
+
+
+def _join_annex_b_nalus(nalus: Sequence[bytes]) -> bytes:
+    out = bytearray()
+    for nalu in nalus:
+        out.extend(b'\x00\x00\x00\x01')
+        out.extend(nalu)
+    return bytes(out)
+
+
+class H264AccessUnitReader:
+    """Incrementally reads an Annex-B H.264 byte stream and yields frame access units."""
+
+    def __init__(self, stream: BinaryIO, *, read_size: int = 65536) -> None:
+        self._stream = stream
+        self._read_size = read_size
+        self._buffer = bytearray()
+        self._current_au: List[bytes] = []
+        self._has_vcl = False
+
+    def _consume_nalu(self, nalu: bytes) -> Optional[bytes]:
+        if not nalu:
+            return None
+        nal_type = _h264_nal_type(nalu)
+        flushed: Optional[bytes] = None
+
+        if nal_type == 9:
+            # Access unit delimiter starts a new frame.
+            if self._has_vcl and self._current_au:
+                flushed = _join_annex_b_nalus(self._current_au)
+                self._current_au = []
+                self._has_vcl = False
+            return flushed
+
+        if nal_type in (6, 7, 8):
+            if self._has_vcl and self._current_au:
+                flushed = _join_annex_b_nalus(self._current_au)
+                self._current_au = []
+                self._has_vcl = False
+            self._current_au.append(nalu)
+            return flushed
+
+        if nal_type in (1, 5):
+            if self._has_vcl and _h264_is_first_mb_zero(nalu):
+                flushed = _join_annex_b_nalus(self._current_au)
+                self._current_au = []
+                self._has_vcl = False
+            self._current_au.append(nalu)
+            self._has_vcl = True
+            return flushed
+
+        self._current_au.append(nalu)
+        return None
+
+    def __iter__(self) -> Iterator[bytes]:
+        while True:
+            chunk = self._stream.read(self._read_size)
+            if not chunk:
+                break
+            self._buffer.extend(chunk)
+
+            pos, sc_len = _find_next_start_code(self._buffer, 0)
+            if pos == -1:
+                if len(self._buffer) > 4 * 1024 * 1024:
+                    self._buffer.clear()
+                continue
+
+            if pos > 0:
+                del self._buffer[:pos]
+                pos = 0
+
+            while True:
+                nal_start = pos + sc_len
+                next_pos, next_sc_len = _find_next_start_code(self._buffer, nal_start)
+                if next_pos == -1:
+                    break
+                nalu = bytes(self._buffer[nal_start:next_pos])
+                pos, sc_len = next_pos, next_sc_len
+                frame = self._consume_nalu(nalu)
+                if frame is not None:
+                    yield frame
+
+            if pos > 0:
+                del self._buffer[:pos]
+
+        # Flush remaining buffered bytes at EOF.
+        for nalu in split_annex_b_nalus(bytes(self._buffer)):
+            frame = self._consume_nalu(nalu)
+            if frame is not None:
+                yield frame
+        self._buffer.clear()
+        if self._current_au and self._has_vcl:
+            yield _join_annex_b_nalus(self._current_au)
+            self._current_au = []
+            self._has_vcl = False
+
+
+def packetize_h264_nalus(nalus: Sequence[bytes], *, mtu: int = _DEFAULT_MTU) -> List[Tuple[bytes, bool]]:
+    """Packetize H.264 NAL units into RFC 6184 Single NAL / FU-A payloads."""
+    filtered = [n for n in nalus if n and _h264_nal_type(n) != 9]
+    packets: List[Tuple[bytes, bool]] = []
+    max_fu_payload = mtu - 2
+
+    for idx, nalu in enumerate(filtered):
+        is_last_nal = idx == len(filtered) - 1
+        if len(nalu) <= mtu:
+            packets.append((nalu, is_last_nal))
+            continue
+
+        nal_header = nalu[0]
+        nal_type = nal_header & 0x1F
+        fu_indicator = (nal_header & 0xE0) | 28  # FU-A indicator
+        body = nalu[1:]
+        offset = 0
+        total = len(body)
+
+        while offset < total:
+            end = min(offset + max_fu_payload, total)
+            is_first = offset == 0
+            is_last_frag = end == total
+            fu_header = nal_type
+            if is_first:
+                fu_header |= 0x80
+            if is_last_frag:
+                fu_header |= 0x40
+            payload = bytes((fu_indicator, fu_header)) + body[offset:end]
+            packets.append((payload, is_last_nal and is_last_frag))
+            offset = end
+
+    return packets
+
+
+def _read_exact(stream: BinaryIO, count: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < count:
+        chunk = stream.read(count - len(buf))
+        if not chunk:
+            break
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def iter_ivf_frames(stream: BinaryIO) -> Iterator[Tuple[bytes, int]]:
+    """Yield ``(frame_bytes, pts)`` tuples from an IVF byte stream (VP8)."""
+    header = _read_exact(stream, 32)
+    if len(header) < 32 or header[:4] != b'DKIF':
+        raise ValueError('Invalid IVF stream header')
+
+    while True:
+        frame_header = _read_exact(stream, 12)
+        if len(frame_header) < 12:
+            break
+        frame_size, pts = struct.unpack('<IQ', frame_header)
+        if frame_size == 0:
+            continue
+        frame_data = _read_exact(stream, frame_size)
+        if len(frame_data) < frame_size:
+            break
+        yield frame_data, pts
+
+
+def packetize_vp8_frame(frame: bytes, picture_id: int, *, mtu: int = _DEFAULT_MTU) -> List[Tuple[bytes, bool]]:
+    """Packetize a VP8 frame into RFC 7741 RTP payloads with 15-bit PictureID."""
+    if not frame:
+        return []
+    pic_id = picture_id & 0x7FFF
+    max_chunk = mtu - 4
+    packets: List[Tuple[bytes, bool]] = []
+    offset = 0
+    total = len(frame)
+
+    while offset < total:
+        end = min(offset + max_chunk, total)
+        is_first = offset == 0
+        is_last = end == total
+        byte0 = 0x90 if is_first else 0x80  # X=1, S=1 on first packet
+        descriptor = bytes((byte0, 0x80, 0x80 | ((pic_id >> 8) & 0x7F), pic_id & 0xFF))
+        packets.append((descriptor + frame[offset:end], is_last))
+        offset = end
+
+    return packets
+
+
+class MediaTransportEncryptor:
+    """Thread-safe RTP/RTCP transport encryptor shared across audio and video on one UDP socket."""
+
+    def __init__(self, secret_key: Sequence[int], mode: TransportEncryptionModes | str) -> None:
+        if not has_nacl:
+            raise RuntimeError('PyNaCl library needed in order to encrypt media packets')
+        self.mode: str = mode
+        self._key_bytes = bytes(secret_key)
+        self._lock = threading.Lock()
+        self._nonce = 0
+        self._aead = nacl.secret.Aead(self._key_bytes) if mode == 'aead_xchacha20_poly1305_rtpsize' else None
+        self._box = nacl.secret.SecretBox(self._key_bytes) if mode != 'aead_xchacha20_poly1305_rtpsize' else None
+
+    def encrypt_packet(self, header: bytes, payload: bytes) -> bytes:
+        with self._lock:
+            mode = self.mode
+            if mode == 'aead_xchacha20_poly1305_rtpsize':
+                nonce = bytearray(24)
+                struct.pack_into('>I', nonce, 0, self._nonce)
+                self._nonce = (self._nonce + 1) & 0xFFFFFFFF
+                assert self._aead is not None
+                ct = self._aead.encrypt(payload, header, bytes(nonce)).ciphertext
+                return header + ct + bytes(nonce[:4])
+
+            if mode == 'xsalsa20_poly1305_lite':
+                nonce = bytearray(24)
+                struct.pack_into('>I', nonce, 0, self._nonce)
+                self._nonce = (self._nonce + 1) & 0xFFFFFFFF
+                assert self._box is not None
+                return header + self._box.encrypt(payload, bytes(nonce)).ciphertext + bytes(nonce[:4])
+
+            if mode == 'xsalsa20_poly1305_suffix':
+                assert self._box is not None
+                nonce = nacl.utils.random(nacl.secret.SecretBox.NONCE_SIZE)
+                return header + self._box.encrypt(payload, nonce).ciphertext + nonce
+
+            if mode == 'xsalsa20_poly1305':
+                assert self._box is not None
+                nonce = bytearray(24)
+                nonce[:12] = header[:12]
+                return header + self._box.encrypt(payload, bytes(nonce)).ciphertext
+
+            raise ValueError(f'Unsupported transport encryption mode: {mode!r}')
+
+
+class RtpMediaSender:
+    """Handles RTP/RTCP framing, DAVE E2EE media encryption, and UDP sending for video and audio."""
+
+    def __init__(
+        self,
+        connection: Any,
+        *,
+        codec: str = 'H264',
+        fps: int = 30,
+        mtu: int = _DEFAULT_MTU,
+        speaking_flag: int = 2,
+        rtcp_sender_reports: bool = True,
+    ) -> None:
+        self.connection = connection
+        self.codec = normalize_video_codec(codec)
+        self.fps = max(1, fps)
+        self.mtu = mtu
+        self.speaking_flag = speaking_flag
+        self.rtcp_sender_reports = rtcp_sender_reports
+
+        self.video_seq = 0
+        self.video_timestamp = 0
+        self.vp8_picture_id = 0
+        self.audio_seq = 0
+        self.audio_timestamp = 0
+
+        self._sr_interval_packets = max(150, self.fps * 5 * 3)
+        self._video_packets_total = 0
+        self._video_bytes_total = 0
+        self._prev_sr_packets = 0
+        self._dave_ready_logged = False
+        self._dave_pending_logged = False
+
+        self._lock = threading.Lock()
+        self.stats: Dict[str, int] = {
+            'video_frames_sent': 0,
+            'video_packets_sent': 0,
+            'video_bytes_sent': 0,
+            'audio_frames_sent': 0,
+            'audio_packets_sent': 0,
+            'dave_encrypted_video_frames': 0,
+            'dave_encrypted_audio_frames': 0,
+            'dave_skipped_errors': 0,
+            'udp_send_errors': 0,
+        }
+
+    def _get_encryptor(self) -> Optional[MediaTransportEncryptor]:
+        getter = getattr(self.connection, 'get_transport_encryptor', None)
+        if getter is not None:
+            return getter()
+        return None
+
+    def _video_payload_type(self) -> int:
+        active = (getattr(self.connection, 'video_codec', None) or self.codec).upper()
+        if active in VIDEO_CODEC_PROFILES:
+            return VIDEO_CODEC_PROFILES[active][0]
+        return VIDEO_CODEC_PROFILES[self.codec][0]
+
+    def _dave_video_codec(self) -> Any:
+        if not has_dave:
+            return None
+        active = (getattr(self.connection, 'video_codec', None) or self.codec).upper()
+        if active == 'VP8':
+            return davey.Codec.vp8
+        return davey.Codec.h264
+
+    def _video_ssrc(self) -> int:
+        getter = getattr(self.connection, 'get_video_ssrc', None)
+        if getter is not None:
+            return getter()
+        return self.connection.ssrc + 1
+
+    def _encrypt_dave_video(self, frame: bytes) -> Optional[bytes]:
+        state = self.connection
+        if state.dave_protocol_version == 0:
+            return frame
+        session = state.dave_session
+        if session is None or not state.can_encrypt:
+            self._dave_ready_logged = False
+            if not self._dave_pending_logged:
+                self._dave_pending_logged = True
+                _log.info('Waiting for DAVE E2EE session to become ready before sending video frames.')
+            # Skip unencrypted video while DAVE key ratchet is pending.
+            return None
+        self._dave_pending_logged = False
+        if not self._dave_ready_logged:
+            self._dave_ready_logged = True
+            _log.info('DAVE E2EE session is ready; sending encrypted %s video frames.', self.codec)
+        dave_codec = self._dave_video_codec()
+        try:
+            encrypted = session.encrypt(davey.MediaType.video, dave_codec, frame)
+            with self._lock:
+                self.stats['dave_encrypted_video_frames'] += 1
+            return encrypted
+        except Exception as exc:
+            with self._lock:
+                self.stats['dave_skipped_errors'] += 1
+            _log.debug('Skipping video frame after DAVE encrypt error: %s', exc)
+            return None
+
+    def _encrypt_dave_audio(self, opus_frame: bytes) -> Optional[bytes]:
+        state = self.connection
+        if state.dave_protocol_version == 0:
+            return opus_frame
+        session = state.dave_session
+        if session is None or not state.can_encrypt:
+            return None
+        try:
+            encrypted = session.encrypt_opus(opus_frame)
+            with self._lock:
+                self.stats['dave_encrypted_audio_frames'] += 1
+            return encrypted
+        except Exception as exc:
+            with self._lock:
+                self.stats['dave_skipped_errors'] += 1
+            _log.debug('Skipping audio frame after DAVE encrypt error: %s', exc)
+            return None
+
+    def _send_raw(self, packet: bytes) -> bool:
+        try:
+            self.connection.send_packet(packet)
+            return True
+        except OSError:
+            with self._lock:
+                self.stats['udp_send_errors'] += 1
+            return False
+
+    def _maybe_send_rtcp_sr(self, encryptor: MediaTransportEncryptor, ssrc: int) -> None:
+        if not self.rtcp_sender_reports:
+            return
+        if self._video_packets_total - self._prev_sr_packets < self._sr_interval_packets:
+            return
+        self._prev_sr_packets = self._video_packets_total
+        now = time.time() + _NTP_EPOCH_OFFSET
+        ntp_sec = int(now)
+        ntp_frac = int((now - ntp_sec) * (1 << 32)) & 0xFFFFFFFF
+
+        header = struct.pack('>BBHI', 0x80, 200, 6, ssrc)
+        body = struct.pack(
+            '>IIIII',
+            ntp_sec & 0xFFFFFFFF,
+            ntp_frac,
+            self.video_timestamp & 0xFFFFFFFF,
+            self._video_packets_total & 0xFFFFFFFF,
+            self._video_bytes_total & 0xFFFFFFFF,
+        )
+        try:
+            packet = encryptor.encrypt_packet(header, body)
+        except Exception as exc:
+            _log.debug('Failed to build RTCP sender report: %s', exc)
+            return
+        self._send_raw(packet)
+
+    def send_video_frame(self, frame: bytes, frame_duration_s: float) -> int:
+        encryptor = self._get_encryptor()
+        if encryptor is None:
+            return 0
+
+        payload_frame = self._encrypt_dave_video(frame)
+        if payload_frame is None:
+            self.video_timestamp = (self.video_timestamp + int(round(_RTP_VIDEO_CLOCK_RATE * frame_duration_s))) & 0xFFFFFFFF
+            return 0
+
+        active_codec = (getattr(self.connection, 'video_codec', None) or self.codec).upper()
+        if active_codec == 'VP8':
+            chunks = packetize_vp8_frame(payload_frame, self.vp8_picture_id, mtu=self.mtu)
+            self.vp8_picture_id = (self.vp8_picture_id + 1) & 0x7FFF
+        else:
+            nalus = split_annex_b_nalus(payload_frame)
+            chunks = packetize_h264_nalus(nalus, mtu=self.mtu)
+
+        if not chunks:
+            return 0
+
+        ssrc = self._video_ssrc()
+        pt = self._video_payload_type()
+        use_ext = encryptor.mode == 'aead_xchacha20_poly1305_rtpsize'
+        packets_sent = 0
+        bytes_sent = 0
+
+        for rtp_payload, is_last in chunks:
+            self.video_seq = (self.video_seq + 1) & 0xFFFF
+            byte0 = 0x90 if use_ext else 0x80
+            byte1 = pt | (0x80 if is_last else 0x00)
+            rtp_header = struct.pack('>BBHII', byte0, byte1, self.video_seq, self.video_timestamp & 0xFFFFFFFF, ssrc)
+
+            if use_ext:
+                aad = rtp_header + _VIDEO_EXTENSION_PREAMBLE
+                plaintext = _VIDEO_EXTENSION_PAYLOAD + rtp_payload
+            else:
+                aad = rtp_header
+                plaintext = rtp_payload
+
+            wire_packet = encryptor.encrypt_packet(aad, plaintext)
+            if self._send_raw(wire_packet):
+                packets_sent += 1
+                bytes_sent += len(wire_packet)
+
+        self._video_packets_total += packets_sent
+        self._video_bytes_total = (self._video_bytes_total + bytes_sent) & 0xFFFFFFFF
+        self._maybe_send_rtcp_sr(encryptor, ssrc)
+
+        self.video_timestamp = (self.video_timestamp + int(round(_RTP_VIDEO_CLOCK_RATE * frame_duration_s))) & 0xFFFFFFFF
+        with self._lock:
+            self.stats['video_frames_sent'] += 1
+            self.stats['video_packets_sent'] += packets_sent
+            self.stats['video_bytes_sent'] += bytes_sent
+        return packets_sent
+
+    def send_audio_packet(self, opus_frame: bytes, *, audio_level: int = RTP_AUDIO_LEVEL_SILENCE) -> bool:
+        encryptor = self._get_encryptor()
+        if encryptor is None:
+            return False
+
+        payload = self._encrypt_dave_audio(opus_frame)
+        if payload is None:
+            self.audio_timestamp = (self.audio_timestamp + opus.Encoder.SAMPLES_PER_FRAME) & 0xFFFFFFFF
+            return False
+
+        self.audio_seq = (self.audio_seq + 1) & 0xFFFF
+        base_header = struct.pack(
+            '>BBHII', 0x80, 0x78, self.audio_seq, self.audio_timestamp & 0xFFFFFFFF, self.connection.ssrc
+        )
+        ext_payload = _audio_rtp_extension_payload(self.speaking_flag, audio_level=audio_level)
+        if encryptor.mode == 'aead_xchacha20_poly1305_rtpsize' and ext_payload:
+            aad = _rtp_header_with_one_byte_extensions(base_header, ext_payload)
+            plaintext = ext_payload + payload
+        else:
+            aad = base_header
+            plaintext = payload
+
+        wire_packet = encryptor.encrypt_packet(aad, plaintext)
+        ok = self._send_raw(wire_packet)
+        self.audio_timestamp = (self.audio_timestamp + opus.Encoder.SAMPLES_PER_FRAME) & 0xFFFFFFFF
+        if ok:
+            with self._lock:
+                self.stats['audio_frames_sent'] += 1
+                self.stats['audio_packets_sent'] += 1
+        return ok
+
+
+class FFmpegMediaStreamer:
+    """Streams video and optional audio from a URL or file via FFmpeg subprocesses."""
+
+    def __init__(
+        self,
+        source: str,
+        sender: RtpMediaSender,
+        options: Optional[StreamOptions] = None,
+        *,
+        after: Optional[Callable[[Optional[Exception]], Any]] = None,
+    ) -> None:
+        self.source = source
+        self.sender = sender
+        self.options = options or StreamOptions()
+        self.after = after
+
+        self._stop_event = threading.Event()
+        self._pause_event = threading.Event()
+        self._pause_event.set()
+        self._proc_lock = threading.Lock()
+        self._video_proc: Optional[subprocess.Popen[bytes]] = None
+        self._audio_proc: Optional[subprocess.Popen[bytes]] = None
+        self._video_thread: Optional[threading.Thread] = None
+        self._audio_thread: Optional[threading.Thread] = None
+        self._stderr_tail: deque[str] = deque(maxlen=25)
+        self._error: Optional[Exception] = None
+        self._finished = False
+        self._after_called = False
+        self.probe_info: Optional[MediaProbeInfo] = None
+
+    def is_running(self) -> bool:
+        return not self._finished and self._video_thread is not None and self._video_thread.is_alive()
+
+    def is_paused(self) -> bool:
+        return not self._pause_event.is_set()
+
+    def pause(self) -> None:
+        self._pause_event.clear()
+
+    def resume(self) -> None:
+        self._pause_event.set()
+
+    def _build_common_input_args(self, is_network: bool, *, source: Optional[str] = None) -> List[str]:
+        opts = self.options
+        input_source = source or self.source
+        args: List[str] = [opts.ffmpeg_executable, '-hide_banner', '-loglevel', 'warning']
+        is_playlist = bool(_PLAYLIST_URL_RE.search(input_source))
+        if is_network and not is_playlist:
+            # Applying HTTP reconnect flags to HLS/DASH playlists loops on playlist EOF in FFmpeg.
+            args.extend(['-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5'])
+        elif not is_network:
+            args.append('-re')
+        if opts.user_agent and is_network:
+            args.extend(['-user_agent', opts.user_agent])
+        if opts.before_options:
+            args.extend(opts.before_options)
+        args.extend(['-i', input_source])
+        return args
+
+    def _build_video_cmd(self, is_network: bool) -> List[str]:
+        opts = self.options
+        cmd = self._build_common_input_args(is_network)
+        cmd.append('-an')
+
+        gop = max(1, int(round(opts.fps * opts.keyframe_interval_seconds)))
+        if opts.copy_video and opts.codec == 'H264':
+            cmd.extend(['-c:v', 'copy', '-bsf:v', 'h264_mp4toannexb', '-f', 'h264'])
+        elif opts.codec == 'VP8':
+            cmd.extend(
+                [
+                    '-vf',
+                    f'scale={opts.width}:{opts.height}:force_original_aspect_ratio=decrease,'
+                    f'pad={opts.width}:{opts.height}:(ow-iw)/2:(oh-ih)/2,format=yuv420p',
+                    '-r',
+                    str(opts.fps),
+                    '-c:v',
+                    'libvpx',
+                    '-deadline',
+                    'realtime',
+                    '-cpu-used',
+                    '8',
+                    '-lag-in-frames',
+                    '0',
+                    '-error-resilient',
+                    '1',
+                    '-b:v',
+                    f'{opts.bitrate_kbps}k',
+                    '-maxrate',
+                    f'{opts.max_bitrate_kbps}k',
+                    '-bufsize',
+                    f'{opts.max_bitrate_kbps * 2}k',
+                    '-g',
+                    str(gop),
+                    '-keyint_min',
+                    str(gop),
+                    '-f',
+                    'ivf',
+                ]
+            )
+        else:
+            encoder = 'h264_nvenc' if opts.hardware_acceleration else 'libx264'
+            cmd.extend(
+                [
+                    '-vf',
+                    f'scale={opts.width}:{opts.height}:force_original_aspect_ratio=decrease,'
+                    f'pad={opts.width}:{opts.height}:(ow-iw)/2:(oh-ih)/2,format=yuv420p',
+                    '-r',
+                    str(opts.fps),
+                    '-c:v',
+                    encoder,
+                ]
+            )
+            if opts.hardware_acceleration:
+                cmd.extend(['-preset', 'p1', '-tune', 'll'])
+            else:
+                cmd.extend(
+                    [
+                        '-preset',
+                        'ultrafast',
+                        '-tune',
+                        'zerolatency',
+                        '-x264-params',
+                        'aud=1:repeat-headers=1:scenecut=0',
+                    ]
+                )
+            cmd.extend(
+                [
+                    '-profile:v',
+                    'baseline',
+                    '-bf',
+                    '0',
+                    '-b:v',
+                    f'{opts.bitrate_kbps}k',
+                    '-maxrate',
+                    f'{opts.max_bitrate_kbps}k',
+                    '-bufsize',
+                    f'{opts.max_bitrate_kbps * 2}k',
+                    '-g',
+                    str(gop),
+                    '-keyint_min',
+                    str(gop),
+                    '-f',
+                    'h264',
+                ]
+            )
+
+        if opts.extra_video_options:
+            cmd.extend(opts.extra_video_options)
+        cmd.append('pipe:1')
+        return cmd
+
+    def _build_audio_cmd(self, is_network: bool, *, source: Optional[str] = None) -> List[str]:
+        opts = self.options
+        audio_input = source or self.source
+        cmd = self._build_common_input_args(_is_network_source(audio_input) if source else is_network, source=audio_input)
+        cmd.extend(
+            [
+                '-vn',
+                '-f',
+                's16le',
+                '-ar',
+                str(_RTP_AUDIO_CLOCK_RATE),
+                '-ac',
+                '2',
+            ]
+        )
+        if opts.extra_audio_options:
+            cmd.extend(opts.extra_audio_options)
+        cmd.append('pipe:1')
+        return cmd
+
+    def start(self) -> MediaProbeInfo:
+        if self._video_thread is not None:
+            raise RuntimeError('FFmpegMediaStreamer has already been started')
+
+        probe = probe_media(
+            self.source,
+            ffprobe_executable=self.options.ffprobe_executable,
+            user_agent=self.options.user_agent,
+        )
+        self.probe_info = probe
+        is_network = _is_network_source(self.source)
+
+        video_cmd = self._build_video_cmd(is_network)
+        _log.debug('Starting FFmpeg video process: %s', ' '.join(video_cmd))
+        video_proc = subprocess.Popen(
+            video_cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            bufsize=0,
+        )
+        with self._proc_lock:
+            self._video_proc = video_proc
+        if video_proc.stderr is not None:
+            threading.Thread(
+                target=self._drain_stderr,
+                args=(video_proc.stderr,),
+                daemon=True,
+                name=f'stream-ffmpeg-stderr:{id(self):#x}',
+            ).start()
+
+        audio_source = self.options.audio_source
+        has_audio_input = bool(audio_source) or probe.has_audio
+        should_stream_audio = self.options.include_audio and has_audio_input and _ensure_opus_loaded()
+        if should_stream_audio:
+            audio_cmd = self._build_audio_cmd(is_network, source=audio_source)
+            _log.debug('Starting FFmpeg audio process: %s', ' '.join(audio_cmd))
+            audio_proc = subprocess.Popen(
+                audio_cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                bufsize=0,
+            )
+            with self._proc_lock:
+                self._audio_proc = audio_proc
+            self._audio_thread = threading.Thread(
+                target=self._run_audio_loop,
+                args=(audio_proc,),
+                daemon=True,
+                name=f'stream-audio-sender:{id(self):#x}',
+            )
+            self._audio_thread.start()
+        elif self.options.include_audio and has_audio_input:
+            _log.warning('Source has audio, but libopus could not be loaded; streaming video only.')
+
+        self._video_thread = threading.Thread(
+            target=self._run_video_loop,
+            args=(video_proc, is_network),
+            daemon=True,
+            name=f'stream-video-sender:{id(self):#x}',
+        )
+        self._video_thread.start()
+        return probe
+
+    def _run_video_loop(self, proc: subprocess.Popen[bytes], is_network: bool) -> None:
+        frame_duration = 1.0 / max(1, self.options.fps)
+        next_frame_time = time.monotonic()
+        stdout = proc.stdout
+        try:
+            if stdout is None:
+                raise RuntimeError('FFmpeg video stdout pipe is unavailable')
+
+            frames: Iterator[bytes]
+            if self.options.codec == 'VP8':
+                frames = (frame for frame, _ in iter_ivf_frames(stdout))
+            else:
+                frames = iter(H264AccessUnitReader(stdout))
+
+            for frame in frames:
+                if self._stop_event.is_set():
+                    break
+                while not self._pause_event.is_set() and not self._stop_event.is_set():
+                    time.sleep(0.05)
+                    next_frame_time = time.monotonic()
+                if self._stop_event.is_set():
+                    break
+
+                now = time.monotonic()
+                sleep_time = next_frame_time - now
+                if sleep_time > 0:
+                    time.sleep(sleep_time)
+                elif is_network and sleep_time < -0.5:
+                    next_frame_time = now
+
+                self.sender.send_video_frame(frame, frame_duration)
+                next_frame_time += frame_duration
+        except Exception as exc:
+            if not self._stop_event.is_set():
+                self._error = exc
+                _log.exception('Error in video streaming loop for %s', self.source)
+        finally:
+            self._cleanup_procs()
+            if proc.returncode not in (None, 0) and not self._stop_event.is_set() and self._error is None:
+                if self._stderr_tail:
+                    _log.warning(
+                        'FFmpeg video process exited with code %s: %s',
+                        proc.returncode,
+                        ' | '.join(self._stderr_tail)[-400:],
+                    )
+            self._finished = True
+            self._fire_after()
+
+    def _drain_stderr(self, pipe: BinaryIO) -> None:
+        try:
+            for raw_line in iter(pipe.readline, b''):
+                line = raw_line.decode('utf-8', 'replace').strip()
+                if line:
+                    self._stderr_tail.append(line)
+        except Exception:
+            pass
+
+    def _run_audio_loop(self, proc: subprocess.Popen[bytes]) -> None:
+        stdout = proc.stdout
+        if stdout is None:
+            return
+        frame_bytes = opus.Encoder.FRAME_SIZE
+        frame_duration = opus.Encoder.FRAME_LENGTH / 1000.0
+        try:
+            encoder = opus.Encoder(
+                application='audio',
+                bitrate=self.options.audio_bitrate_kbps,
+                fec=True,
+                expected_packet_loss=0.15,
+                bandwidth='full',
+                signal_type='music',
+            )
+        except Exception as exc:
+            _log.warning('Failed to initialize Opus encoder for stream audio: %s', exc)
+            return
+
+        next_time = time.monotonic()
+        try:
+            while not self._stop_event.is_set():
+                while not self._pause_event.is_set() and not self._stop_event.is_set():
+                    time.sleep(0.05)
+                    next_time = time.monotonic()
+                if self._stop_event.is_set():
+                    break
+
+                pcm = _read_exact(stdout, frame_bytes)
+                if len(pcm) < frame_bytes:
+                    break
+
+                audio_level = _audio_level_from_pcm(pcm)
+                encoded = encoder.encode(pcm, opus.Encoder.SAMPLES_PER_FRAME)
+
+                now = time.monotonic()
+                sleep_time = next_time - now
+                if sleep_time > 0:
+                    time.sleep(sleep_time)
+                elif sleep_time < -0.5:
+                    next_time = now
+
+                self.sender.send_audio_packet(encoded, audio_level=audio_level)
+                next_time += frame_duration
+        except Exception as exc:
+            if not self._stop_event.is_set():
+                _log.debug('Audio streaming loop stopped: %s', exc)
+
+    def _terminate_proc(self, proc: Optional[subprocess.Popen[bytes]]) -> None:
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+        except OSError:
+            pass
+        for pipe in (proc.stdin, proc.stdout, proc.stderr):
+            if pipe is not None:
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
+    def _cleanup_procs(self) -> None:
+        with self._proc_lock:
+            video_proc = self._video_proc
+            audio_proc = self._audio_proc
+            self._video_proc = None
+            self._audio_proc = None
+        self._terminate_proc(video_proc)
+        self._terminate_proc(audio_proc)
+
+    def _fire_after(self) -> None:
+        if self._after_called or self.after is None:
+            return
+        self._after_called = True
+        try:
+            self.after(self._error)
+        except Exception:
+            _log.exception('Error calling stream after callback')
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._pause_event.set()
+        self._cleanup_procs()
+        current = threading.current_thread()
+        for thread in (self._video_thread, self._audio_thread):
+            if thread is not None and thread is not current and thread.is_alive():
+                thread.join(timeout=2.0)
+        self._finished = True
