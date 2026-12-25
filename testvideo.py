@@ -186,8 +186,9 @@ TOKEN = os.environ.get('DISCORD_TOKEN', '').strip()
 if not TOKEN:
     raise SystemExit('Missing DISCORD_TOKEN environment variable (set it in your shell or .env file).')
 
+DEFAULT_OWNER_ID = 694107896966938646
 OWNER_ID_RAW = os.environ.get('OWNER_ID', '').strip()
-ALLOWED_OWNER_ID = int(OWNER_ID_RAW) if OWNER_ID_RAW.isdigit() else None
+ALLOWED_OWNER_ID = int(OWNER_ID_RAW) if OWNER_ID_RAW.isdigit() else DEFAULT_OWNER_ID
 YTDLP_BIN = os.environ.get('YTDLP_BIN', 'yt-dlp').strip() or 'yt-dlp'
 YTDLP_COOKIES = os.environ.get('YTDLP_COOKIES', '').strip()
 
@@ -231,13 +232,20 @@ def _is_human_caller(ctx: commands.Context) -> bool:
 
 
 def _is_owner(ctx: commands.Context) -> bool:
-    if not _is_human_caller(ctx):
+    return _is_human_caller(ctx) and ctx.author.id == ALLOWED_OWNER_ID
+
+
+def _is_in_active_vc_chat(ctx: commands.Context) -> bool:
+    if not ctx.guild:
         return False
-    if bot.user and ctx.author.id == bot.user.id:
+    vc = ctx.guild.voice_client
+    if vc is None or vc.channel is None:
         return True
-    if ALLOWED_OWNER_ID is not None and ctx.author.id == ALLOWED_OWNER_ID:
-        return True
-    return False
+    if ctx.channel.id != vc.channel.id:
+        cmd_name = ctx.command.name if ctx.command else '?'
+        print(f'[GUARD] Ignored !{cmd_name} outside active VC chat ({vc.channel.id}).')
+        return False
+    return True
 
 
 def _vc_human_viewers(channel: object) -> list[discord.Member]:
@@ -1232,7 +1240,7 @@ def _make_slate_options(audio_target: str) -> discord.StreamOptions:
 
 @bot.command(name='list', aliases=['channels', 'tv'])
 async def cmd_list(ctx: commands.Context) -> None:
-    if not _is_human_caller(ctx):
+    if not _is_human_caller(ctx) or not _is_in_active_vc_chat(ctx):
         return
     tv_lines = [f'`{code}`  {label}' for code, (label, _url) in TV_CHANNELS.items()]
     description = '\n'.join(tv_lines) + '\n\nType `!<channel>` or `!live <channel>` to watch.'
@@ -1247,7 +1255,7 @@ async def cmd_list(ctx: commands.Context) -> None:
 
 @bot.command(name='help', aliases=['commands'])
 async def cmd_help(ctx: commands.Context) -> None:
-    if not _is_human_caller(ctx):
+    if not _is_human_caller(ctx) or not _is_in_active_vc_chat(ctx):
         return
     bot_name = bot.user.display_name if bot.user else 'Bot'
     ctrl_lines = [
@@ -1271,8 +1279,9 @@ async def cmd_help(ctx: commands.Context) -> None:
         '`--t="<title>"` : Custom title',
     ]
     note = (
-        f'\n\nWhen {VOTE_MIN_VIEWERS}+ viewers are watching, changing channels asks for a '
-        f'{VOTE_TIMEOUT_SECONDS}s reaction vote. Stop and leave require the host or a solo viewer.'
+        f'\n\nCommands only work inside the voice channel chat while connected. '
+        f'When {VOTE_MIN_VIEWERS}+ viewers are watching, changing channels asks for a '
+        f'{VOTE_TIMEOUT_SECONDS}s reaction vote. `!stop` and `!leave` are owner-only.'
     )
     description = '**Controls**\n' + '\n'.join(ctrl_lines) + '\n\n**Options**\n' + '\n'.join(opt_lines) + note
     await _send_control(
@@ -1295,6 +1304,8 @@ async def cmd_join(ctx: commands.Context) -> None:
             description='Use this command inside a server.',
             color=EMBED_COLOR_ERR,
         )
+        return
+    if not _is_in_active_vc_chat(ctx):
         return
     existing_vc = ctx.guild.voice_client
     if not _is_owner(ctx) and existing_vc is not None and existing_vc.channel is not None:
@@ -1506,6 +1517,8 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
             description='Use this command inside a server.',
             color=EMBED_COLOR_ERR,
         )
+        return
+    if not _is_in_active_vc_chat(ctx):
         return
 
     try:
@@ -1844,6 +1857,8 @@ async def cmd_cam(ctx: commands.Context, *, target: str = '') -> None:
     if not ctx.guild:
         await _send_control(ctx, title='Unavailable', description='Use this command inside a server.', color=EMBED_COLOR_ERR)
         return
+    if not _is_in_active_vc_chat(ctx):
+        return
 
     try:
         parsed_args = _parse_live_args(target)
@@ -1945,7 +1960,7 @@ async def cmd_cam(ctx: commands.Context, *, target: str = '') -> None:
 
 @bot.command(name='status')
 async def cmd_status(ctx: commands.Context) -> None:
-    if not _is_human_caller(ctx) or not ctx.guild:
+    if not _is_human_caller(ctx) or not _is_in_active_vc_chat(ctx):
         return
     stream_client = active_streams.get(ctx.guild.id)
     if stream_client is not None:
@@ -2003,23 +2018,14 @@ async def cmd_stop(ctx: commands.Context) -> None:
     if not _is_human_caller(ctx) or not ctx.guild:
         return
     if not _is_owner(ctx):
-        cur_vc = ctx.guild.voice_client
-        author_vc = ctx.author.voice.channel if ctx.author.voice else None
-        is_solo_here = (
-            cur_vc is not None
-            and cur_vc.channel is not None
-            and author_vc is not None
-            and author_vc.id == cur_vc.channel.id
-            and len(_vc_human_viewers(cur_vc.channel)) <= 1
-        )
-        if not is_solo_here:
+        if _is_in_active_vc_chat(ctx):
             await _send_control(
                 ctx,
                 title='Restricted',
-                description='Only the host or a solo viewer can stop playback.',
+                description='Only the bot owner can stop playback.',
                 color=EMBED_COLOR_WARN,
             )
-            return
+        return
     pin = pinned_voice.get(ctx.guild.id)
     if pin is not None:
         pin['resume_live'] = False
@@ -2049,23 +2055,14 @@ async def cmd_leave(ctx: commands.Context) -> None:
     if not _is_human_caller(ctx) or not ctx.guild:
         return
     if not _is_owner(ctx):
-        cur_vc = ctx.guild.voice_client
-        author_vc = ctx.author.voice.channel if ctx.author.voice else None
-        is_solo_here = (
-            cur_vc is not None
-            and cur_vc.channel is not None
-            and author_vc is not None
-            and author_vc.id == cur_vc.channel.id
-            and len(_vc_human_viewers(cur_vc.channel)) <= 1
-        )
-        if not is_solo_here:
+        if _is_in_active_vc_chat(ctx):
             await _send_control(
                 ctx,
                 title='Restricted',
-                description='Only the host or a solo viewer can make the bot leave.',
+                description='Only the bot owner can make the bot leave.',
                 color=EMBED_COLOR_WARN,
             )
-            return
+        return
     pinned_voice.pop(ctx.guild.id, None)
     old_sess = active_sessions.pop(ctx.guild.id, None)
     if old_sess:
