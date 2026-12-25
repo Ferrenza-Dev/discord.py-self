@@ -333,6 +333,7 @@ class StreamOptions:
     aspect_ratio: Optional[str] = None
     subtitle_path: Optional[str] = None
     start_time_seconds: Optional[float] = None
+    allow_playlist_seek: bool = False
     encoder_preset: str = 'superfast'
     video_profile: str = 'main'
     auto_bitrate: bool = False
@@ -850,25 +851,50 @@ class RtpMediaSender:
             return getter()
         return None
 
-    def _get_audio_encryptor(self) -> Optional[MediaTransportEncryptor]:
-        conn = self.audio_connection
-        if conn is self.connection:
-            return self._get_encryptor()
-        getter = getattr(conn, 'get_transport_encryptor', None)
-        if getter is not None:
-            return getter()
-        secret_key = getattr(conn, 'secret_key', None)
-        mode = getattr(conn, 'mode', None)
-        if not secret_key or not mode or not isinstance(mode, str):
-            return None
-        try:
-            key_tuple = (tuple(secret_key), mode)
-        except TypeError:
-            return None
-        if self._audio_encryptor is None or self._audio_encryptor_key != key_tuple:
-            self._audio_encryptor = MediaTransportEncryptor(secret_key, mode)
-            self._audio_encryptor_key = key_tuple
-        return self._audio_encryptor
+    def set_audio_route(
+        self,
+        audio_connection: Any,
+        audio_speaking_flag: int,
+        *,
+        audio_seq: Optional[int] = None,
+    ) -> bool:
+        """Atomically update the target voice connection and speaking flag for outgoing audio."""
+        with self._lock:
+            changed = (
+                self.audio_connection is not audio_connection
+                or self.audio_speaking_flag != audio_speaking_flag
+            )
+            if not changed:
+                return False
+            self.audio_connection = audio_connection
+            self.audio_speaking_flag = audio_speaking_flag
+            self._audio_encryptor = None
+            self._audio_encryptor_key = None
+            self._last_audio_sr_mono = None
+            if audio_seq is not None:
+                self.audio_seq = audio_seq
+            return True
+
+    def _get_audio_encryptor(self, conn: Optional[Any] = None) -> Optional[MediaTransportEncryptor]:
+        with self._lock:
+            conn = self.audio_connection if conn is None else conn
+            if conn is self.connection:
+                return self._get_encryptor()
+            getter = getattr(conn, 'get_transport_encryptor', None)
+            if getter is not None:
+                return getter()
+            secret_key = getattr(conn, 'secret_key', None)
+            mode = getattr(conn, 'mode', None)
+            if not secret_key or not mode or not isinstance(mode, str):
+                return None
+            try:
+                key_tuple = (tuple(secret_key), mode)
+            except TypeError:
+                return None
+            if self._audio_encryptor is None or self._audio_encryptor_key != key_tuple:
+                self._audio_encryptor = MediaTransportEncryptor(secret_key, mode)
+                self._audio_encryptor_key = key_tuple
+            return self._audio_encryptor
 
     def _video_payload_type(self) -> int:
         active = (getattr(self.connection, 'video_codec', None) or self.codec).upper()
@@ -1251,7 +1277,10 @@ class RtpMediaSender:
         rtp_timestamp: Optional[int] = None,
         media_time_s: Optional[float] = None,
     ) -> bool:
-        encryptor = self._get_audio_encryptor()
+        with self._lock:
+            audio_conn = self.audio_connection
+            audio_speaking_flag = self.audio_speaking_flag
+        encryptor = self._get_audio_encryptor(audio_conn)
         if encryptor is None:
             return False
 
@@ -1266,11 +1295,10 @@ class RtpMediaSender:
             self.audio_timestamp = next_ts
             return False
 
-        audio_conn = self.audio_connection
         self.audio_timestamp = pkt_ts
         self.audio_seq = (self.audio_seq + 1) & 0xFFFF
         base_header = struct.pack('>BBHII', 0x80, 0x78, self.audio_seq, pkt_ts, audio_conn.ssrc)
-        ext_payload = _audio_rtp_extension_payload(self.audio_speaking_flag, audio_level=audio_level)
+        ext_payload = _audio_rtp_extension_payload(audio_speaking_flag, audio_level=audio_level)
         if encryptor.mode == 'aead_xchacha20_poly1305_rtpsize' and ext_payload:
             aad = _rtp_header_with_one_byte_extensions(base_header, ext_payload)
             plaintext = ext_payload + payload
@@ -1309,6 +1337,7 @@ class FFmpegMediaStreamer:
         options: Optional[StreamOptions] = None,
         *,
         after: Optional[Callable[[Optional[Exception]], Any]] = None,
+        defer_output: bool = False,
     ) -> None:
         self.source = source
         self.sender = sender
@@ -1318,6 +1347,10 @@ class FFmpegMediaStreamer:
         self._stop_event = threading.Event()
         self._pause_event = threading.Event()
         self._pause_event.set()
+        self._activated = threading.Event()
+        if not defer_output:
+            self._activated.set()
+        self._first_video_ready = threading.Event()
         self._proc_lock = threading.Lock()
         self._video_proc: Optional[subprocess.Popen[bytes]] = None
         self._audio_proc: Optional[subprocess.Popen[bytes]] = None
@@ -1460,7 +1493,7 @@ class FFmpegMediaStreamer:
                 args.extend(['-live_start_index', str(opts.live_start_index)])
         if opts.user_agent and is_network:
             args.extend(['-user_agent', opts.user_agent])
-        if opts.start_time_seconds and opts.start_time_seconds > 0 and not is_playlist:
+        if opts.start_time_seconds and opts.start_time_seconds > 0 and (not is_playlist or opts.allow_playlist_seek):
             args.extend(['-ss', f'{opts.start_time_seconds:.2f}'])
         if opts.before_options:
             args.extend(opts.before_options)
@@ -1906,6 +1939,25 @@ class FFmpegMediaStreamer:
             self._latest_keyframe = snapshot
         self._keyframe_ready.set()
 
+    def activate(self) -> None:
+        """Release a deferred streamer so its first buffered frames begin transmitting."""
+        self._activated.set()
+
+    def _wait_until_activated(self) -> bool:
+        while not self._activated.is_set() and not self._stop_event.is_set():
+            self._activated.wait(timeout=0.05)
+        return not self._stop_event.is_set()
+
+    def wait_for_first_frame(self, timeout: float = 10.0) -> bool:
+        """Block until the first video frame is buffered, EOF/error occurs, or timeout expires."""
+        deadline = time.monotonic() + max(0.0, timeout)
+        while not self._first_video_ready.is_set() and not self._stop_event.is_set() and not self._finished:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            self._first_video_ready.wait(timeout=min(0.05, remaining))
+        return self._first_video_ready.is_set() and not self._stop_event.is_set()
+
     def wait_for_keyframe(self, timeout: float = 10.0) -> bool:
         """Block until at least one decodable H.264 keyframe is cached or stop is requested."""
         deadline = time.monotonic() + max(0.0, timeout)
@@ -1994,6 +2046,9 @@ class FFmpegMediaStreamer:
 
                 if not started:
                     started = True
+                    self._first_video_ready.set()
+                    if not self._wait_until_activated():
+                        break
                     self._wait_start_barrier(is_video=True)
                     if self._stop_event.is_set():
                         break
@@ -2108,6 +2163,8 @@ class FFmpegMediaStreamer:
 
                 if not started:
                     started = True
+                    if not self._wait_until_activated():
+                        break
                     self._wait_start_barrier(is_video=False)
                     if self._stop_event.is_set():
                         break

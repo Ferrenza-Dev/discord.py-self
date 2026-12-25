@@ -441,19 +441,43 @@ class StreamClient(StreamProtocol):
             sender.codec = opts.codec
             sender.mtu = opts.mtu
             sender.rtcp_sender_reports = opts.rtcp_sender_reports
-            if sender.audio_connection is not audio_connection or sender.audio_speaking_flag != audio_speaking_flag:
-                sender.audio_connection = audio_connection
-                sender.audio_speaking_flag = audio_speaking_flag
-                sender._audio_encryptor = None
-                sender._audio_encryptor_key = None
-                sender._last_audio_sr_mono = None
-                if audio_target == 'mic':
-                    sender.audio_seq = getattr(self.voice_client, 'sequence', 0)
+            audio_seq = getattr(self.voice_client, 'sequence', 0) if audio_target == 'mic' else None
+            sender.set_audio_route(audio_connection, audio_speaking_flag, audio_seq=audio_seq)
             # Require a fresh keyframe on the new source before forwarding frames.
             sender._awaiting_keyframe = True
         self._audio_target = audio_target
         self._attach_rtcp_listener(sender)
         return sender
+
+    async def switch_audio_target(self, audio_target: str) -> str:
+        """Hot-swap outgoing audio between ``stream`` and ``mic`` without restarting FFmpeg."""
+        from .video_player import normalize_audio_target
+
+        target = normalize_audio_target(audio_target)
+        old_target = self._audio_target
+        if old_target == target:
+            return target
+        audio_connection, audio_speaking_flag = self._resolve_audio_route(target)
+        sender = self._sender
+        if sender is not None:
+            audio_seq = getattr(self.voice_client, 'sequence', 0) if target == 'mic' else None
+            sender.set_audio_route(audio_connection, audio_speaking_flag, audio_seq=audio_seq)
+        self._audio_target = target
+        try:
+            await self._set_audio_speaking(False, old_target)
+        except Exception:
+            pass
+        if self._streamer is not None and self._streamer.is_running():
+            probe = getattr(self._streamer, 'probe_info', None)
+            opts = getattr(self._streamer, 'options', None)
+            include_audio = True if opts is None else opts.include_audio
+            has_audio = (
+                include_audio
+                if probe is None
+                else ((probe.has_audio or bool(opts and opts.audio_source)) and include_audio)
+            )
+            await self._set_audio_speaking(has_audio, target)
+        return target
 
     def _resolve_audio_route(self, audio_target: str) -> Tuple[Any, int]:
         if audio_target == 'mic':
@@ -549,6 +573,7 @@ class StreamClient(StreamProtocol):
         *,
         options: Optional[StreamOptions] = None,
         after: Optional[Callable[[Optional[Exception]], Any]] = None,
+        seamless: bool = False,
     ) -> MediaProbeInfo:
         """Start or seamlessly replace the media source on this Go Live stream."""
         if not self.is_connected():
@@ -560,6 +585,77 @@ class StreamClient(StreamProtocol):
         audio_target = opts.audio_target
         audio_connection, audio_speaking_flag = self._resolve_audio_route(audio_target)
 
+        codec_mismatch = bool(self._connection.video_codec and self._connection.video_codec.upper() != opts.codec)
+        old_streamer = self._streamer
+        can_seamless = (
+            seamless
+            and old_streamer is not None
+            and old_streamer.is_running()
+            and self._sender is not None
+            and not codec_mismatch
+        )
+
+        if can_seamless and self._sender is not None:
+            sender = self._sender
+            streamer_ref: Optional[FFmpegMediaStreamer] = None
+
+            def _wrapped_after(error: Optional[Exception]) -> None:
+                if streamer_ref is not None and self._streamer is not streamer_ref:
+                    return
+                if self.loop.is_running() and not self.loop.is_closed():
+                    asyncio.run_coroutine_threadsafe(self._clear_media_state(audio_target), self.loop)
+                if after is not None:
+                    after(error)
+
+            streamer = FFmpegMediaStreamer(source, sender, opts, after=_wrapped_after, defer_output=True)
+            streamer_ref = streamer
+            probe = await self.loop.run_in_executor(None, streamer.probe)
+            await self.loop.run_in_executor(None, streamer.start)
+            ready = await self.loop.run_in_executor(None, streamer.wait_for_first_frame, 10.0)
+            if not ready:
+                streamer.stop()
+                raise ClientException('Timed out preparing replacement stream; kept current stream running.')
+
+            self._cancel_preview_task()
+            self._streamer = streamer
+            old_streamer.stop()  # type: ignore[union-attr]
+            sender.codec = opts.codec
+            sender.mtu = opts.mtu
+            sender.rtcp_sender_reports = opts.rtcp_sender_reports
+            audio_seq = getattr(self.voice_client, 'sequence', 0) if audio_target == 'mic' else None
+            sender.set_audio_route(audio_connection, audio_speaking_flag, audio_seq=audio_seq)
+            sender._awaiting_keyframe = True
+            sender.fps = max(1, int(round(streamer.effective_fps)))
+            self._audio_target = audio_target
+            self._attach_rtcp_listener(sender)
+            if old_target != audio_target:
+                try:
+                    await self._set_audio_speaking(False, old_target)
+                except Exception:
+                    pass
+            baseline_frames = sender.stats['video_frames_sent']
+            await self.set_video_attributes(
+                True,
+                width=streamer.effective_width,
+                height=streamer.effective_height,
+                fps=max(1, int(round(streamer.effective_fps))),
+                max_bitrate_bps=getattr(streamer, 'effective_max_bitrate_kbps', opts.max_bitrate_kbps) * 1000,
+            )
+            has_audio = (probe.has_audio or bool(opts.audio_source)) and opts.include_audio
+            await self._set_audio_speaking(has_audio, audio_target)
+            streamer.activate()
+            if (
+                opts.stream_preview
+                and opts.codec == 'H264'
+                and (probe.has_video or opts.audio_visualizer != 'none')
+                and self.stream.is_owner()
+            ):
+                interval_s = max(15.0, float(opts.preview_interval_seconds))
+                self._preview_task = self.loop.create_task(
+                    self._preview_loop(streamer, sender, interval_s, baseline_frames=baseline_frames)
+                )
+            return probe
+
         # Swap out any active FFmpeg streamer without tearing down the Go Live RTC/DAVE session.
         self._stop_active_streamer()
         if self._sender is not None and old_target != audio_target:
@@ -568,12 +664,12 @@ class StreamClient(StreamProtocol):
             except Exception:
                 pass
 
-        if self._connection.video_codec and self._connection.video_codec.upper() != opts.codec:
+        if codec_mismatch:
             await self._connection.ws.session_update(self.codecs)
 
         sender = self._prepare_sender(opts, audio_connection, audio_speaking_flag)
 
-        streamer_ref: Optional[FFmpegMediaStreamer] = None
+        streamer_ref = None
 
         def _wrapped_after(error: Optional[Exception]) -> None:
             if streamer_ref is not None and self._streamer is not streamer_ref:

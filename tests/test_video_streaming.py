@@ -1009,6 +1009,97 @@ class VideoStreamingTests(unittest.TestCase):
             self.assertEqual(cmd[cmd.index('-maxrate') + 1], exp_max)
             self.assertEqual(cmd[cmd.index('-bufsize') + 1], exp_max)
 
+    def test_playlist_seek_opt_in_and_deferred_streamer_activation(self) -> None:
+        sender = RtpMediaSender(object(), codec='H264', fps=25)
+        opts_seek = StreamOptions(start_time_seconds=42.5, allow_playlist_seek=True)
+        hls = FFmpegMediaStreamer('https://example.com/vod/index.m3u8', sender, opts_seek, defer_output=True)
+        cmd = hls._build_common_input_args(is_network=True)
+        self.assertEqual(cmd[cmd.index('-ss') + 1], '42.50')
+        self.assertFalse(hls._activated.is_set())
+        self.assertFalse(hls.wait_for_first_frame(timeout=0.05))
+        hls.activate()
+        self.assertTrue(hls._activated.is_set())
+
+    def test_stream_client_hot_swap_audio_target_keeps_streamer_running(self) -> None:
+        async def _run() -> None:
+            events: list[tuple[str, int]] = []
+
+            async def _record_speak(target: str, flags: Any) -> None:
+                events.append((target, flags.value))
+
+            class _Conn:
+                ssrc = 8000
+                video_codec = 'H264'
+                dave_protocol_version = 0
+                dave_session = None
+                can_encrypt = True
+                secret_key = list(range(32))
+                mode = 'aead_xchacha20_poly1305_rtpsize'
+                ws = types.SimpleNamespace(
+                    speak=lambda flags: _record_speak('stream', flags),
+                    video_state=lambda **kw: asyncio.sleep(0),
+                )
+
+                def is_connected(self) -> bool:
+                    return True
+
+                def get_video_ssrc(self) -> int:
+                    return 8001
+
+                def get_rtx_ssrc(self) -> int:
+                    return 8002
+
+                def send_packet(self, pkt: bytes) -> None:
+                    pass
+
+            mic_conn = types.SimpleNamespace(
+                ssrc=9000,
+                dave_protocol_version=0,
+                dave_session=None,
+                can_encrypt=True,
+                secret_key=list(range(32)),
+                mode='aead_xchacha20_poly1305_rtpsize',
+                send_packet=lambda pkt: None,
+            )
+            vc = types.SimpleNamespace(
+                _connection=mic_conn,
+                sequence=77,
+                is_connected=lambda: True,
+                is_playing=lambda: False,
+                update_speaking_state=lambda flags: _record_speak('mic', flags),
+            )
+            sc = StreamClient.__new__(StreamClient)
+            sc.voice_client = vc  # type: ignore[assignment]
+            sc.loop = asyncio.get_running_loop()
+            sc._preferred_codec = 'H264'
+            sc._connection = _Conn()  # type: ignore[assignment]
+            sc._streamer = types.SimpleNamespace(
+                is_running=lambda: True,
+                probe_info=MediaProbeInfo(has_video=True, has_audio=True),
+                options=StreamOptions(include_audio=True),
+            )
+            sc._sender = RtpMediaSender(sc._connection, codec='H264', fps=25, speaking_flag=2)
+            sc._preview_task = None
+            sc._last_preview_upload_mono = None
+            sc._rtcp_listener = None
+            sc._video_enabled = True
+            sc._audio_target = 'stream'
+
+            active_streamer = sc._streamer
+            await sc.switch_audio_target('mic')
+            self.assertIs(sc._streamer, active_streamer)
+            self.assertEqual(sc._audio_target, 'mic')
+            self.assertIs(sc._sender.audio_connection, mic_conn)
+            self.assertEqual(sc._sender.audio_seq, 77)
+            self.assertEqual(events, [('stream', 0), ('mic', 1)])
+
+            await sc.switch_audio_target('stream')
+            self.assertIs(sc._streamer, active_streamer)
+            self.assertIs(sc._sender.audio_connection, sc._connection)
+            self.assertEqual(events[-2:], [('mic', 0), ('stream', 2)])
+
+        asyncio.run(_run())
+
 
 if __name__ == '__main__':
     unittest.main()

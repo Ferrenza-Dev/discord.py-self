@@ -527,6 +527,7 @@ async def _prepare_stream(
         aspect_ratio=parsed_args.aspect_ratio,
         subtitle_path=subtitle_path,
         start_time_seconds=None if resolved.get('is_live') else start_time_seconds,
+        allow_playlist_seek=not bool(resolved.get('is_live')),
         encoder_preset=STREAM_OPTIONS.encoder_preset,
         video_profile=STREAM_OPTIONS.video_profile,
         auto_bitrate=parsed_args.preset is None,
@@ -666,12 +667,36 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
 
     action_label = 'Updating' if is_override else 'Loading'
     display_label = parsed_args.title or resolved_target
+    if is_override and prev_session is not None and stream_client.is_playing():
+        prev_args_obj = prev_session['args']
+        assert isinstance(prev_args_obj, LiveCommandArgs)
+        video_unchanged = (
+            prev_args_obj.width == parsed_args.width
+            and prev_args_obj.height == parsed_args.height
+            and prev_args_obj.fps == parsed_args.fps
+            and prev_args_obj.aspect_ratio == parsed_args.aspect_ratio
+            and prev_args_obj.subtitle == parsed_args.subtitle
+            and prev_args_obj.preset == parsed_args.preset
+        )
+        old_audio_target = prev_args_obj.audio_target or STREAM_OPTIONS.audio_target
+        if video_unchanged and audio_target != old_audio_target:
+            try:
+                await stream_client.switch_audio_target(audio_target)
+                prev_session['args'] = parsed_args
+                await ctx.send(f'Switched audio route to `{audio_target}` seamlessly (no restart).')
+            except Exception as exc:
+                print(f'[LIVE] Failed to switch audio route: {exc}')
+                await ctx.send('Failed to switch audio route. Kept current stream running.')
+            return
+
     status_msg = await ctx.send(f'{action_label} Go Live stream (`{audio_target}`): `{display_label}`')
     new_sub_path: str | None = None
     active_sub_path: str | None = old_sub_path
+    use_seamless = is_override and stream_client.is_playing()
     try:
-        # Show the animated spinner immediately while resolving and starting the target source.
-        await stream_client.play_slate('Loading...', spinner=True, options=slate_opts)
+        # Show the animated spinner only when starting a new source, not during seamless overrides.
+        if not use_seamless:
+            await stream_client.play_slate('Loading...', spinner=True, options=slate_opts)
         prev_sub = (
             prev_session['args'].subtitle  # type: ignore[attr-defined]
             if (is_override and prev_session is not None)
@@ -714,7 +739,7 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
             if expected is not None and not bot.is_closed():
                 asyncio.run_coroutine_threadsafe(_return_to_idle(expected), bot.loop)
 
-        probe = await stream_client.play(video_url, options=opts, after=_after)
+        probe = await stream_client.play(video_url, options=opts, after=_after, seamless=use_seamless)
         live_streamer_ref['streamer'] = stream_client._streamer
         if not is_override and prev_session and prev_session.get('sub_path') != active_sub_path:
             _cleanup_temp_file(prev_session.get('sub_path'))  # type: ignore[arg-type]
@@ -761,6 +786,9 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
     except Exception as exc:
         _cleanup_temp_file(new_sub_path)
         print(f'[LIVE] Failed to start stream: {exc}')
+        if use_seamless and stream_client.is_playing():
+            await status_msg.edit(content='Failed to apply update; kept current stream running.')
+            return
         if stream_client.is_connected():
             try:
                 await stream_client.play_slate('No Live', subtitle='Waiting for source', spinner=False, options=slate_opts)
