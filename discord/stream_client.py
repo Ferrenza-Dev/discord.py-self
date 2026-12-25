@@ -235,6 +235,7 @@ class StreamClient(StreamProtocol):
         self._connection: StreamConnectionState = StreamConnectionState(self, stream)
         self._streamer: Optional[FFmpegMediaStreamer] = None
         self._sender: Optional[RtpMediaSender] = None
+        self._preview_task: Optional[asyncio.Task[None]] = None
         self._video_enabled: bool = False
         self._audio_target: str = 'stream'
 
@@ -448,7 +449,49 @@ class StreamClient(StreamProtocol):
         await self.loop.run_in_executor(None, streamer.start)
         if (probe.has_audio or bool(opts.audio_source)) and opts.include_audio:
             await self._set_audio_speaking(True, audio_target)
+        if opts.stream_preview and opts.codec == 'H264' and self.stream.is_owner():
+            self._cancel_preview_task()
+            interval_s = max(15.0, float(opts.preview_interval_seconds))
+            self._preview_task = self.loop.create_task(self._preview_loop(streamer, interval_s))
         return probe
+
+    def _cancel_preview_task(self) -> None:
+        task = self._preview_task
+        self._preview_task = None
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _preview_loop(self, streamer: FFmpegMediaStreamer, interval_s: float) -> None:
+        try:
+            ready = await self.loop.run_in_executor(None, streamer.wait_for_keyframe, 10.0)
+            if not ready:
+                return
+            first = True
+            while self._streamer is streamer and streamer.is_running() and self.is_connected():
+                if not first:
+                    await asyncio.sleep(interval_s)
+                first = False
+                if self._streamer is not streamer or not streamer.is_running() or not self.is_connected():
+                    break
+                if not self.stream.is_owner():
+                    break
+                jpeg = await self.loop.run_in_executor(None, streamer.capture_preview_jpeg)
+                if not jpeg:
+                    await asyncio.sleep(min(5.0, interval_s))
+                    continue
+                try:
+                    await self.stream.create_preview(jpeg)
+                    _log.debug('Uploaded Go Live stream preview (%d bytes).', len(jpeg))
+                except Exception as exc:
+                    status = getattr(exc, 'status', None)
+                    if status in (403, 404):
+                        _log.debug('Stopping stream preview uploads after HTTP %s.', status)
+                        break
+                    _log.debug('Failed to upload Go Live stream preview: %s', exc)
+                    if status == 429:
+                        await asyncio.sleep(max(interval_s, 60.0))
+        except asyncio.CancelledError:
+            return
 
     async def _set_audio_speaking(self, speaking: bool, audio_target: str) -> None:
         if audio_target == 'mic':
@@ -481,6 +524,7 @@ class StreamClient(StreamProtocol):
             self._streamer.resume()
 
     def stop(self) -> None:
+        self._cancel_preview_task()
         streamer = self._streamer
         self._streamer = None
         if streamer is not None:

@@ -527,6 +527,7 @@ class VideoStreamingTests(unittest.TestCase):
             sc._connection = _FakeConn(7000)  # type: ignore[assignment]
             sc._streamer = None
             sc._sender = None
+            sc._preview_task = None
             sc._video_enabled = False
             sc._audio_target = 'stream'
 
@@ -535,7 +536,10 @@ class VideoStreamingTests(unittest.TestCase):
             orig_streamer = sc_mod.FFmpegMediaStreamer
             sc_mod.FFmpegMediaStreamer = _FakeStreamer  # type: ignore[assignment]
             try:
-                await sc.play('https://example.com/live.m3u8', options=StreamOptions(audio_target='mic'))
+                await sc.play(
+                    'https://example.com/live.m3u8',
+                    options=StreamOptions(audio_target='mic', stream_preview=False),
+                )
                 self.assertEqual(sc._audio_target, 'mic')
                 self.assertEqual(sc._sender.audio_seq, 123)  # type: ignore[union-attr]
                 self.assertIn(('start', 5000), events)
@@ -547,6 +551,54 @@ class VideoStreamingTests(unittest.TestCase):
                 sc_mod.FFmpegMediaStreamer = orig_streamer  # type: ignore[assignment]
 
         asyncio.run(_run())
+
+    def test_record_h264_keyframe_and_capture_preview_jpeg(self) -> None:
+        import subprocess
+
+        gen = subprocess.run(
+            [
+                'ffmpeg',
+                '-hide_banner',
+                '-loglevel',
+                'error',
+                '-f',
+                'lavfi',
+                '-i',
+                'testsrc=size=640x360:rate=25',
+                '-frames:v',
+                '1',
+                '-c:v',
+                'libx264',
+                '-preset',
+                'ultrafast',
+                '-profile:v',
+                'baseline',
+                '-x264-params',
+                'aud=1:repeat-headers=1:scenecut=0',
+                '-pix_fmt',
+                'yuv420p',
+                '-f',
+                'h264',
+                'pipe:1',
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=10,
+            check=True,
+        )
+        sender = RtpMediaSender(object(), codec='H264', fps=25)
+        streamer = FFmpegMediaStreamer('https://example.com/live.m3u8', sender, StreamOptions(stream_preview=True))
+        streamer._record_h264_keyframe(gen.stdout)
+        self.assertTrue(streamer.wait_for_keyframe(timeout=0.5))
+        jpeg = streamer.capture_preview_jpeg(max_width=560, quality=6)
+        self.assertIsNotNone(jpeg)
+        assert jpeg is not None
+        self.assertTrue(jpeg.startswith(b'\xff\xd8\xff'))
+        self.assertTrue(jpeg.endswith(b'\xff\xd9'))
+        self.assertLess(len(jpeg), 200_000)
+
+        with self.assertRaises(ValueError):
+            StreamOptions(preview_interval_seconds=0)
 
 
 if __name__ == '__main__':

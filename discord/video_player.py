@@ -260,10 +260,14 @@ class StreamOptions:
     live_start_index: Optional[int] = -2
     single_process_av: bool = True
     audio_target: str = 'stream'
+    stream_preview: bool = True
+    preview_interval_seconds: float = 90.0
 
     def __post_init__(self) -> None:
         self.codec = normalize_video_codec(self.codec)
         self.audio_target = normalize_audio_target(self.audio_target)
+        if self.preview_interval_seconds <= 0:
+            raise ValueError('preview_interval_seconds must be positive')
         if self.width <= 0 or self.height <= 0:
             raise ValueError('width and height must be positive integers')
         if self.fps <= 0:
@@ -1016,6 +1020,11 @@ class FFmpegMediaStreamer:
         self._video_queue: queue.Queue[Any] = queue.Queue(maxsize=_VIDEO_QUEUE_MAXSIZE)
         self._video_ready = threading.Event()
         self._audio_ready = threading.Event()
+        self._keyframe_ready = threading.Event()
+        self._keyframe_lock = threading.Lock()
+        self._latest_keyframe: Optional[bytes] = None
+        self._cached_sps: Optional[bytes] = None
+        self._cached_pps: Optional[bytes] = None
         self._expect_audio = False
         self._clock_lock = threading.Lock()
         self._clock_origin_mono: Optional[float] = None
@@ -1400,6 +1409,93 @@ class FFmpegMediaStreamer:
                 continue
         return False
 
+    def _record_h264_keyframe(self, frame: bytes) -> None:
+        nalus = split_annex_b_nalus(frame)
+        has_sps = False
+        has_pps = False
+        has_idr = False
+        for nalu in nalus:
+            nal_type = _h264_nal_type(nalu)
+            if nal_type == 7:
+                self._cached_sps = nalu
+                has_sps = True
+            elif nal_type == 8:
+                self._cached_pps = nalu
+                has_pps = True
+            elif nal_type == 5:
+                has_idr = True
+        if not has_idr:
+            return
+        if has_sps and has_pps:
+            snapshot = frame
+        elif self._cached_sps is not None and self._cached_pps is not None:
+            snapshot = _join_annex_b_nalus([self._cached_sps, self._cached_pps]) + frame
+        else:
+            return
+        with self._keyframe_lock:
+            self._latest_keyframe = snapshot
+        self._keyframe_ready.set()
+
+    def wait_for_keyframe(self, timeout: float = 10.0) -> bool:
+        """Block until at least one decodable H.264 keyframe is cached or stop is requested."""
+        deadline = time.monotonic() + max(0.0, timeout)
+        while not self._keyframe_ready.is_set() and not self._stop_event.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            self._keyframe_ready.wait(timeout=min(0.1, remaining))
+        return self._keyframe_ready.is_set() and not self._stop_event.is_set()
+
+    def capture_preview_jpeg(self, *, max_width: int = 560, quality: int = 6) -> Optional[bytes]:
+        """Decode the latest cached H.264 keyframe into a small JPEG thumbnail."""
+        if self.options.codec != 'H264':
+            return None
+        with self._keyframe_lock:
+            keyframe = self._latest_keyframe
+        if not keyframe:
+            return None
+        width = max(160, int(max_width))
+        q_val = max(2, min(31, int(quality)))
+        cmd = [
+            self.options.ffmpeg_executable,
+            '-hide_banner',
+            '-loglevel',
+            'error',
+            '-f',
+            'h264',
+            '-i',
+            'pipe:0',
+            '-frames:v',
+            '1',
+            '-vf',
+            f"scale='min({width},iw)':-2",
+            '-q:v',
+            str(q_val),
+            '-f',
+            'image2pipe',
+            '-vcodec',
+            'mjpeg',
+            'pipe:1',
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                input=keyframe,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=5.0,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            _log.debug('Failed to render stream preview JPEG: %s', exc)
+            return None
+        if proc.returncode != 0 or not proc.stdout.startswith(b'\xff\xd8\xff'):
+            err = proc.stderr.decode('utf-8', 'replace').strip()
+            if err:
+                _log.debug('FFmpeg preview decode failed (%s): %s', proc.returncode, err[:200])
+            return None
+        return proc.stdout
+
     def _run_video_reader(self, stdout: BinaryIO) -> None:
         try:
             frames: Iterator[bytes]
@@ -1408,9 +1504,12 @@ class FFmpegMediaStreamer:
             else:
                 frames = iter(H264AccessUnitReader(stdout))
 
+            capture_keyframes = self.options.codec == 'H264' and self.options.stream_preview
             for frame in frames:
                 if self._stop_event.is_set():
                     break
+                if capture_keyframes:
+                    self._record_h264_keyframe(frame)
                 if not self._put_video_item(frame):
                     break
         except Exception as exc:
@@ -1655,6 +1754,7 @@ class FFmpegMediaStreamer:
     def stop(self) -> None:
         self._stop_event.set()
         self._pause_event.set()
+        self._keyframe_ready.set()
         self._cleanup_procs()
         current = threading.current_thread()
         for thread in (self._video_reader_thread, self._video_thread, self._audio_thread):
