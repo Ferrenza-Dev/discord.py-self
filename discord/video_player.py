@@ -2357,19 +2357,29 @@ class FFmpegMediaStreamer:
                 # Close the synthetic 2x2 lavfi video source once the audio-only input ends.
                 self._cleanup_procs()
 
-    def _terminate_proc(self, proc: Optional[subprocess.Popen[bytes]]) -> None:
+    def _terminate_proc(self, proc: Optional[subprocess.Popen[bytes]], *, close_pipes: bool = False) -> None:
         if proc is None:
             return
         try:
             if proc.poll() is None:
                 proc.terminate()
                 try:
-                    proc.wait(timeout=2.0)
+                    proc.wait(timeout=1.5)
                 except subprocess.TimeoutExpired:
                     proc.kill()
-                    proc.wait(timeout=2.0)
+                    try:
+                        proc.wait(timeout=1.5)
+                    except subprocess.TimeoutExpired:
+                        pass
         except OSError:
             pass
+        if close_pipes:
+            self._close_proc_pipes(proc)
+
+    @staticmethod
+    def _close_proc_pipes(proc: Optional[subprocess.Popen[bytes]]) -> None:
+        if proc is None:
+            return
         for pipe in (proc.stdin, proc.stdout, proc.stderr):
             if pipe is not None:
                 try:
@@ -2377,7 +2387,7 @@ class FFmpegMediaStreamer:
                 except OSError:
                     pass
 
-    def _cleanup_procs(self) -> None:
+    def _cleanup_procs(self) -> List[subprocess.Popen[bytes]]:
         with self._proc_lock:
             video_proc = self._video_proc
             audio_proc = self._audio_proc
@@ -2395,10 +2405,16 @@ class FFmpegMediaStreamer:
                     sock.close()
                 except OSError:
                     pass
-        self._terminate_proc(video_proc)
-        self._terminate_proc(audio_proc)
+        # Terminate child processes before closing pipes so reader threads exit on EOF
+        # instead of deadlocking on Windows CRT file descriptor locks during pipe.close().
+        terminated: List[subprocess.Popen[bytes]] = []
+        for proc in (video_proc, audio_proc):
+            if proc is not None:
+                self._terminate_proc(proc, close_pipes=False)
+                terminated.append(proc)
         if release_timer:
             _release_high_res_timer()
+        return terminated
 
     def _fire_after(self) -> None:
         if self._after_called or self.after is None:
@@ -2412,12 +2428,20 @@ class FFmpegMediaStreamer:
     def stop(self) -> None:
         self._stop_event.set()
         self._pause_event.set()
+        self._activated.set()
         self._keyframe_ready.set()
-        self._cleanup_procs()
+        terminated = self._cleanup_procs()
         current = threading.current_thread()
-        for thread in (self._video_reader_thread, self._video_thread, self._audio_thread):
+        threads = (self._video_reader_thread, self._video_thread, self._audio_thread)
+        all_stopped = True
+        for thread in threads:
             if thread is not None and thread is not current and thread.is_alive():
                 thread.join(timeout=2.0)
+                if thread.is_alive():
+                    all_stopped = False
+        if all_stopped:
+            for proc in terminated:
+                self._close_proc_pipes(proc)
         self._finished = True
 
 

@@ -327,7 +327,7 @@ class StreamClient(StreamProtocol):
     async def on_stream_delete(self, stream: Stream, reason: StreamDeleteReason, /) -> None:
         _log.info('Stream %s deleted by server (reason=%s).', stream.key, reason)
         self._detach_rtcp_listener()
-        self.stop()
+        await self.loop.run_in_executor(None, self.stop)
         if self._connection.state is not ConnectionFlowState.disconnected:
             await self._connection.soft_disconnect(with_state=ConnectionFlowState.disconnected)
         self.cleanup()
@@ -344,7 +344,7 @@ class StreamClient(StreamProtocol):
 
     async def disconnect(self, *, force: bool = False) -> None:
         self._detach_rtcp_listener()
-        self.stop()
+        await self.loop.run_in_executor(None, self.stop)
         await self._connection.disconnect(force=force, cleanup=True, wait=False)
         self.cleanup()
 
@@ -1021,7 +1021,7 @@ class VideoVoiceClient(VoiceClient):
         return await super().create_stream(timeout=timeout, reconnect=reconnect, cls=cls)
 
     async def disconnect(self, *, force: bool = False) -> None:
-        self.stop_video()
+        await self.loop.run_in_executor(None, self.stop_video)
         for stream_client in tuple(self.stream_clients):
             try:
                 await stream_client.disconnect(force=force)

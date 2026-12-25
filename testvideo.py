@@ -1210,10 +1210,13 @@ async def cmd_stop(ctx: commands.Context) -> None:
         _cleanup_temp_file(old_sess.get('sub_path'))  # type: ignore[arg-type]
     stream_client = active_streams.pop(ctx.guild.id, None)
     if stream_client is not None:
-        await stream_client.disconnect(force=True)
+        try:
+            await asyncio.wait_for(stream_client.disconnect(force=True), timeout=5.0)
+        except Exception as exc:
+            print(f'[STOP] Stream disconnect warning: {type(exc).__name__}')
     vc = ctx.guild.voice_client
     if isinstance(vc, discord.VideoVoiceClient) and vc.is_playing_video():
-        vc.stop_video()
+        await bot.loop.run_in_executor(None, vc.stop_video)
     await _send_control(
         ctx,
         title='Stream Stopped',
@@ -1231,10 +1234,16 @@ async def cmd_leave(ctx: commands.Context) -> None:
         _cleanup_temp_file(old_sess.get('sub_path'))  # type: ignore[arg-type]
     stream_client = active_streams.pop(ctx.guild.id, None)
     if stream_client is not None:
-        await stream_client.disconnect(force=True)
+        try:
+            await asyncio.wait_for(stream_client.disconnect(force=True), timeout=5.0)
+        except Exception as exc:
+            print(f'[LEAVE] Stream disconnect warning: {type(exc).__name__}')
     vc = ctx.guild.voice_client
     if vc is not None:
-        await vc.disconnect(force=True)
+        try:
+            await asyncio.wait_for(vc.disconnect(force=True), timeout=5.0)
+        except Exception as exc:
+            print(f'[LEAVE] Voice disconnect warning: {type(exc).__name__}')
     await _send_control(ctx, title='Disconnected', description='Left the voice channel.', color=EMBED_COLOR_WARN)
 
 
