@@ -1354,6 +1354,8 @@ class DiscordVoiceWebSocket:
                     data['protocol_version'],
                 )
                 state.dave_pending_transitions[data['transition_id']] = data['protocol_version']
+                if hasattr(state.dave_session, 'prepare_transition'):
+                    state.dave_session.prepare_transition(data['transition_id'], data['protocol_version'])
                 if data['transition_id'] == 0:
                     await state._execute_transition(data['transition_id'])
                 else:
@@ -1399,17 +1401,24 @@ class DiscordVoiceWebSocket:
         elif op == self.MLS_ANNOUNCE_COMMIT_TRANSITION:
             transition_id = struct.unpack_from('>H', msg, 3)[0]
             try:
-                state.dave_session.process_commit(msg[5:])
-                if transition_id != 0:
-                    state.dave_pending_transitions[transition_id] = state.dave_protocol_version
-                    await self.send_transition_ready(transition_id)
-                _log.debug('MLS commit processed for transition ID %d.', transition_id)
+                should_prepare = state.dave_session.process_commit(msg[5:])
+                if should_prepare is False:
+                    _log.debug('MLS commit ignored for transition ID %d.', transition_id)
+                else:
+                    if hasattr(state.dave_session, 'prepare_transition'):
+                        state.dave_session.prepare_transition(transition_id, state.dave_protocol_version)
+                    if transition_id != 0:
+                        state.dave_pending_transitions[transition_id] = state.dave_protocol_version
+                        await self.send_transition_ready(transition_id)
+                    _log.debug('MLS commit processed for transition ID %d.', transition_id)
             except Exception:
                 await state._recover_from_invalid_commit(transition_id)
         elif op == self.MLS_WELCOME:
             transition_id = struct.unpack_from('>H', msg, 3)[0]
             try:
                 state.dave_session.process_welcome(msg[5:])
+                if hasattr(state.dave_session, 'prepare_transition'):
+                    state.dave_session.prepare_transition(transition_id, state.dave_protocol_version)
                 if transition_id != 0:
                     state.dave_pending_transitions[transition_id] = state.dave_protocol_version
                     await self.send_transition_ready(transition_id)

@@ -348,7 +348,11 @@ class VoiceConnectionState:
 
     @property
     def can_encrypt(self) -> bool:
-        return self.dave_protocol_version != 0 and self.dave_session is not None and self.dave_session.ready
+        return (
+            self.dave_protocol_version != 0
+            and self.dave_session is not None
+            and bool(getattr(self.dave_session, 'can_encrypt', self.dave_session.ready))
+        )
 
     @property
     def dave_group_id(self) -> int:
@@ -365,6 +369,8 @@ class VoiceConnectionState:
                 self.dave_session = davey.DaveSession(self.dave_protocol_version, self.user.id, self.dave_group_id)
 
             if self.dave_session is not None:
+                if self.dave_downgraded:
+                    self.dave_session.set_passthrough_mode(True)
                 await self.voice_client.ws.send_binary(
                     DiscordVoiceWebSocket.MLS_KEY_PACKAGE, self.dave_session.get_serialized_key_package()
                 )
@@ -400,6 +406,12 @@ class VoiceConnectionState:
             if self.dave_session:
                 self.dave_session.set_passthrough_mode(True, 10)
             _log.debug('DAVE Session upgraded.')
+
+        if self.dave_session is not None and transition_id != 0 and hasattr(self.dave_session, 'execute_transition'):
+            try:
+                self.dave_session.execute_transition(transition_id)
+            except Exception as exc:
+                _log.warning('Failed to execute DAVE transition ID %d: %s', transition_id, exc)
 
         # In the future, the session should be signaled too, but for now theres just v1
         _log.debug('Transition ID %d executed.', transition_id)
