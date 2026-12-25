@@ -899,6 +899,25 @@ class VideoStreamingTests(unittest.TestCase):
         self.assertIn(r"subtitles='C\:/subs/movie\[1\].srt'", vf)
         self.assertTrue(vf.endswith('format=yuv420p'))
 
+    def test_vbv_bufsize_matches_maxrate_and_start_time_seek(self) -> None:
+        opts = StreamOptions(
+            width=1280,
+            height=720,
+            fps=24,
+            bitrate_kbps=2000,
+            max_bitrate_kbps=3500,
+            start_time_seconds=95.5,
+        )
+        sender = RtpMediaSender(object(), codec='H264', fps=24)
+        streamer = FFmpegMediaStreamer('https://example.com/movie.mp4', sender, opts)
+        cmd = streamer._build_video_cmd(is_network=True)
+        self.assertEqual(cmd[cmd.index('-ss') + 1], '95.50')
+        self.assertEqual(cmd[cmd.index('-bufsize') + 1], '3500k')
+
+        hls = FFmpegMediaStreamer('https://example.com/live.m3u8', sender, opts)
+        hls_cmd = hls._build_common_input_args(is_network=True)
+        self.assertNotIn('-ss', hls_cmd)
+
 
 if __name__ == '__main__':
     unittest.main()

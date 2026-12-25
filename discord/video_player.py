@@ -319,6 +319,7 @@ class StreamOptions:
     visualizer_fps: int = 15
     aspect_ratio: Optional[str] = None
     subtitle_path: Optional[str] = None
+    start_time_seconds: Optional[float] = None
 
     def __post_init__(self) -> None:
         self.codec = normalize_video_codec(self.codec)
@@ -326,6 +327,8 @@ class StreamOptions:
         self.audio_visualizer = normalize_audio_visualizer(self.audio_visualizer)
         if self.aspect_ratio is not None:
             _parse_aspect_ratio(self.aspect_ratio)
+        if self.start_time_seconds is not None and self.start_time_seconds < 0:
+            raise ValueError('start_time_seconds must be non-negative')
         if self.preview_interval_seconds <= 0:
             raise ValueError('preview_interval_seconds must be positive')
         if self.visualizer_width < 160 or self.visualizer_height < 120:
@@ -997,8 +1000,20 @@ class RtpMediaSender:
         use_ext = encryptor.mode == 'aead_xchacha20_poly1305_rtpsize'
         packets_sent = 0
         bytes_sent = 0
+        total_chunks = len(chunks)
+        # Spread large IDR/frame bursts smoothly across part of the frame slot to reduce router/ISP packet drops.
+        pace_step_s = 0.0
+        pace_next = 0.0
+        if total_chunks >= 8:
+            spread_s = min(0.012, max(0.002, frame_duration_s * 0.45))
+            pace_step_s = spread_s / (total_chunks / 4.0)
+            pace_next = time.perf_counter()
 
-        for rtp_payload, is_last in chunks:
+        for idx, (rtp_payload, is_last) in enumerate(chunks):
+            if pace_step_s > 0.0 and idx > 0 and (idx % 4) == 0:
+                pace_next += pace_step_s
+                while time.perf_counter() < pace_next:
+                    pass
             self.video_seq = (self.video_seq + 1) & 0xFFFF
             byte0 = 0x90 if use_ext else 0x80
             byte1 = pt | (0x80 if is_last else 0x00)
@@ -1240,6 +1255,8 @@ class FFmpegMediaStreamer:
                 args.extend(['-live_start_index', str(opts.live_start_index)])
         if opts.user_agent and is_network:
             args.extend(['-user_agent', opts.user_agent])
+        if opts.start_time_seconds and opts.start_time_seconds > 0 and not is_playlist:
+            args.extend(['-ss', f'{opts.start_time_seconds:.2f}'])
         if opts.before_options:
             args.extend(opts.before_options)
         args.extend(['-i', input_source])
@@ -1274,7 +1291,7 @@ class FFmpegMediaStreamer:
                 args = ['-map', '[v]', '-an', '-fps_mode', 'cfr', '-r', str(gop)]
                 target_br = min(opts.bitrate_kbps, 450)
                 max_br = min(opts.max_bitrate_kbps, 750)
-                br_args = ['-b:v', f'{target_br}k', '-maxrate', f'{max_br}k', '-bufsize', f'{max_br * 2}k']
+                br_args = ['-b:v', f'{target_br}k', '-maxrate', f'{max_br}k', '-bufsize', f'{max_br}k']
             else:
                 args = ['-map', '1:v:0', '-an', '-vf', 'format=yuv420p', '-fps_mode', 'cfr']
                 br_args = []
@@ -1386,7 +1403,7 @@ class FFmpegMediaStreamer:
                     '-maxrate',
                     f'{opts.max_bitrate_kbps}k',
                     '-bufsize',
-                    f'{opts.max_bitrate_kbps * 2}k',
+                    f'{opts.max_bitrate_kbps}k',
                     '-g',
                     str(gop),
                     '-keyint_min',
@@ -1422,7 +1439,7 @@ class FFmpegMediaStreamer:
                     '-maxrate',
                     f'{opts.max_bitrate_kbps}k',
                     '-bufsize',
-                    f'{opts.max_bitrate_kbps * 2}k',
+                    f'{opts.max_bitrate_kbps}k',
                     '-g',
                     str(gop),
                     '-keyint_min',

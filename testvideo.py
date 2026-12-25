@@ -7,6 +7,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
 from dataclasses import dataclass
 from urllib.parse import parse_qs, urlparse
@@ -59,7 +60,7 @@ GDRIVE_ID_RE = re.compile(r'/file/d/([A-Za-z0-9_-]{10,})')
 
 @dataclass
 class LiveCommandArgs:
-    audio_target: str = 'stream'
+    audio_target: str | None = None
     target: str = ''
     width: int | None = None
     height: int | None = None
@@ -68,6 +69,7 @@ class LiveCommandArgs:
     subtitle: str | None = None
     aspect_ratio: str | None = None
     preset: str | None = None
+    has_flags: bool = False
 
 logging.basicConfig(
     level=logging.INFO,
@@ -131,6 +133,7 @@ bot = commands.Bot(
     user_bot=ALLOWED_OWNER_ID is not None,
 )
 active_streams: dict[int, discord.StreamClient] = {}
+active_sessions: dict[int, dict[str, object]] = {}
 
 
 def _is_authorized(ctx: commands.Context) -> bool:
@@ -277,7 +280,7 @@ def _parse_resolution(raw: str) -> tuple[int, int]:
 
 
 def _parse_live_args(raw: str) -> LiveCommandArgs:
-    result = LiveCommandArgs(audio_target=STREAM_OPTIONS.audio_target)
+    result = LiveCommandArgs()
     stripped = raw.strip()
     if not stripped:
         return result
@@ -293,38 +296,52 @@ def _parse_live_args(raw: str) -> LiveCommandArgs:
         tok = tokens[idx]
         if tok == '--mic':
             result.audio_target = 'mic'
+            result.has_flags = True
         elif tok == '--stream':
             result.audio_target = 'stream'
+            result.has_flags = True
         elif tok.startswith('--r='):
             result.width, result.height = _parse_resolution(tok[4:])
+            result.has_flags = True
         elif tok == '--r' and idx + 1 < len(tokens):
             idx += 1
             result.width, result.height = _parse_resolution(tokens[idx])
+            result.has_flags = True
         elif tok.startswith('--f='):
             result.fps = max(1, min(60, int(tok[4:])))
+            result.has_flags = True
         elif tok == '--f' and idx + 1 < len(tokens):
             idx += 1
             result.fps = max(1, min(60, int(tokens[idx])))
+            result.has_flags = True
         elif tok.startswith('--t='):
             result.title = tok[4:].strip()
+            result.has_flags = True
         elif tok == '--t' and idx + 1 < len(tokens):
             idx += 1
             result.title = tokens[idx].strip()
+            result.has_flags = True
         elif tok.startswith('--st='):
             result.subtitle = tok[5:].strip()
+            result.has_flags = True
         elif tok == '--st' and idx + 1 < len(tokens):
             idx += 1
             result.subtitle = tokens[idx].strip()
+            result.has_flags = True
         elif tok.startswith('--ar='):
             result.aspect_ratio = tok[5:].strip()
+            result.has_flags = True
         elif tok == '--ar' and idx + 1 < len(tokens):
             idx += 1
             result.aspect_ratio = tokens[idx].strip()
+            result.has_flags = True
         elif tok.startswith('--p='):
             result.preset = tok[4:].strip().lower()
+            result.has_flags = True
         elif tok == '--p' and idx + 1 < len(tokens):
             idx += 1
             result.preset = tokens[idx].strip().lower()
+            result.has_flags = True
         else:
             target_parts.append(tok)
         idx += 1
@@ -333,6 +350,28 @@ def _parse_live_args(raw: str) -> LiveCommandArgs:
         raise ValueError(f'Unknown preset {result.preset!r}; expected SD or HD.')
     result.target = ' '.join(target_parts).strip()
     return result
+
+
+def _merge_live_args(prev: LiveCommandArgs, override: LiveCommandArgs) -> LiveCommandArgs:
+    width = override.width if override.width is not None else prev.width
+    height = override.height if override.height is not None else prev.height
+    fps = override.fps if override.fps is not None else prev.fps
+    if override.preset is not None and override.width is None and override.height is None:
+        width, height = None, None
+    if override.preset is not None and override.fps is None:
+        fps = None
+    return LiveCommandArgs(
+        audio_target=override.audio_target if override.audio_target is not None else prev.audio_target,
+        target=prev.target,
+        width=width,
+        height=height,
+        fps=fps,
+        title=override.title if override.title is not None else prev.title,
+        subtitle=override.subtitle if override.subtitle is not None else prev.subtitle,
+        aspect_ratio=override.aspect_ratio if override.aspect_ratio is not None else prev.aspect_ratio,
+        preset=override.preset if override.preset is not None else prev.preset,
+        has_flags=True,
+    )
 
 
 def _download_subtitle_sync(url: str) -> str:
@@ -390,7 +429,9 @@ async def _prepare_stream(
     *,
     parsed_args: LiveCommandArgs,
     subtitle_path: str | None = None,
-) -> tuple[str, str, discord.StreamOptions, bool]:
+    start_time_seconds: float | None = None,
+    cached_resolved: dict[str, object] | None = None,
+) -> tuple[str, str, discord.StreamOptions, bool, dict[str, object] | None]:
     width = STREAM_OPTIONS.width
     height = STREAM_OPTIONS.height
     fps = STREAM_OPTIONS.fps
@@ -404,6 +445,7 @@ async def _prepare_stream(
     if parsed_args.fps is not None:
         fps = parsed_args.fps
 
+    audio_target = parsed_args.audio_target or STREAM_OPTIONS.audio_target
     explicit_resize = parsed_args.preset is not None or parsed_args.height is not None or parsed_args.fps is not None
     match_source = (parsed_args.aspect_ratio is None) and (not explicit_resize or STREAM_OPTIONS.match_source)
 
@@ -424,14 +466,20 @@ async def _prepare_stream(
             match_source=match_source,
             live_start_index=STREAM_OPTIONS.live_start_index,
             single_process_av=STREAM_OPTIONS.single_process_av,
-            audio_target=parsed_args.audio_target,
+            audio_target=audio_target,
             audio_visualizer=STREAM_OPTIONS.audio_visualizer,
             aspect_ratio=parsed_args.aspect_ratio,
             subtitle_path=subtitle_path,
+            start_time_seconds=start_time_seconds,
         )
-        return target, parsed_args.title or target, opts, False
+        return target, parsed_args.title or target, opts, False, None
 
-    resolved = await asyncio.to_thread(_resolve_with_ytdlp_sync, target, max_height=height)
+    cached_max_h = int(cached_resolved.get('max_height', 0)) if cached_resolved else 0
+    if cached_resolved is not None and height <= cached_max_h:
+        resolved = cached_resolved
+    else:
+        resolved = await asyncio.to_thread(_resolve_with_ytdlp_sync, target, max_height=height)
+        resolved['max_height'] = height
 
     opts = discord.StreamOptions(
         width=width,
@@ -450,12 +498,13 @@ async def _prepare_stream(
         match_source=match_source,
         live_start_index=STREAM_OPTIONS.live_start_index,
         single_process_av=STREAM_OPTIONS.single_process_av,
-        audio_target=parsed_args.audio_target,
+        audio_target=audio_target,
         audio_visualizer=STREAM_OPTIONS.audio_visualizer,
         aspect_ratio=parsed_args.aspect_ratio,
         subtitle_path=subtitle_path,
+        start_time_seconds=None if resolved.get('is_live') else start_time_seconds,
     )
-    return str(resolved['video_url']), parsed_args.title or str(resolved['title']), opts, True
+    return str(resolved['video_url']), parsed_args.title or str(resolved['title']), opts, True, resolved
 
 
 async def _ensure_voice(ctx: commands.Context) -> discord.VideoVoiceClient | None:
@@ -533,8 +582,34 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
     except ValueError as exc:
         await ctx.send(f'Invalid option: `{exc}`')
         return
-    audio_target = parsed_args.audio_target
-    resolved_target = parsed_args.target or DEFAULT_STREAM_URL
+    prev_session = active_sessions.get(ctx.guild.id)
+    is_override = (
+        not parsed_args.target
+        and parsed_args.has_flags
+        and prev_session is not None
+        and ctx.guild.id in active_streams
+        and active_streams[ctx.guild.id].is_connected()
+    )
+    resume_seconds: float | None = None
+    cached_resolved: dict[str, object] | None = None
+    old_sub_path: str | None = None
+    if is_override and prev_session is not None:
+        prev_args = prev_session['args']
+        assert isinstance(prev_args, LiveCommandArgs)
+        parsed_args = _merge_live_args(prev_args, parsed_args)
+        resolved_target = prev_args.target
+        old_sub_path = prev_session.get('sub_path')  # type: ignore[assignment]
+        cached_resolved = prev_session.get('resolved')  # type: ignore[assignment]
+        is_playlist = bool(re.search(r'\.(?:m3u8?|mpd)(?:$|[?#])', resolved_target, re.IGNORECASE))
+        is_live_src = bool(prev_session.get('is_live')) or is_playlist
+        if not is_live_src:
+            base_off = float(prev_session.get('offset_s', 0.0))  # type: ignore[arg-type]
+            started = float(prev_session.get('started_mono', time.monotonic()))  # type: ignore[arg-type]
+            resume_seconds = max(0.0, base_off + (time.monotonic() - started))
+    else:
+        resolved_target = parsed_args.target or DEFAULT_STREAM_URL
+
+    audio_target = parsed_args.audio_target or STREAM_OPTIONS.audio_target
 
     vc = await _ensure_voice(ctx)
     if vc is None:
@@ -544,6 +619,9 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
     stream_client = await _ensure_stream_client(ctx.guild.id, vc)
 
     if not resolved_target:
+        old_sess = active_sessions.pop(ctx.guild.id, None)
+        if old_sess:
+            _cleanup_temp_file(old_sess.get('sub_path'))  # type: ignore[arg-type]
         status_msg = await ctx.send('Starting standby screen: **No Live**')
         try:
             await stream_client.play_slate('No Live', subtitle='Waiting for source', spinner=False, options=slate_opts)
@@ -559,17 +637,32 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
             await status_msg.edit(content='Failed to start standby screen. Check terminal logs.')
         return
 
-    status_msg = await ctx.send(f'Loading Go Live stream (`{audio_target}`): `{parsed_args.title or resolved_target}`')
-    temp_sub_path: str | None = None
+    action_label = 'Updating' if is_override else 'Loading'
+    display_label = parsed_args.title or resolved_target
+    status_msg = await ctx.send(f'{action_label} Go Live stream (`{audio_target}`): `{display_label}`')
+    new_sub_path: str | None = None
+    active_sub_path: str | None = old_sub_path
     try:
         # Show the animated spinner immediately while resolving and starting the target source.
         await stream_client.play_slate('Loading...', spinner=True, options=slate_opts)
-        temp_sub_path = await _fetch_subtitle(ctx, parsed_args.subtitle)
-        video_url, label, opts, via_ytdlp = await _prepare_stream(
+        prev_sub = (
+            prev_session['args'].subtitle  # type: ignore[attr-defined]
+            if (is_override and prev_session is not None)
+            else None
+        )
+        if is_override and parsed_args.subtitle is not None and parsed_args.subtitle == prev_sub:
+            active_sub_path = old_sub_path
+        elif parsed_args.subtitle:
+            new_sub_path = await _fetch_subtitle(ctx, parsed_args.subtitle)
+            active_sub_path = new_sub_path
+        video_url, label, opts, via_ytdlp, resolved_meta = await _prepare_stream(
             resolved_target,
             parsed_args=parsed_args,
-            subtitle_path=temp_sub_path,
+            subtitle_path=active_sub_path,
+            start_time_seconds=resume_seconds,
+            cached_resolved=cached_resolved,
         )
+        parsed_args.target = resolved_target
         live_streamer_ref: dict[str, object] = {}
 
         async def _return_to_idle(expected: object) -> None:
@@ -577,13 +670,15 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
                 return
             if stream_client._streamer is not expected or not stream_client.is_connected():
                 return
+            ended_sess = active_sessions.pop(ctx.guild.id, None)
+            if ended_sess:
+                _cleanup_temp_file(ended_sess.get('sub_path'))  # type: ignore[arg-type]
             try:
                 await stream_client.play_slate('No Live', subtitle='Waiting for source', spinner=False, options=slate_opts)
             except Exception as idle_exc:
                 print(f'[LIVE] Failed to return to No Live slate: {idle_exc}')
 
         def _after(error: Exception | None) -> None:
-            _cleanup_temp_file(temp_sub_path)
             if error:
                 print(f'[LIVE] Stream ended with error: {error}')
             else:
@@ -594,6 +689,18 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
 
         probe = await stream_client.play(video_url, options=opts, after=_after)
         live_streamer_ref['streamer'] = stream_client._streamer
+        if not is_override and prev_session and prev_session.get('sub_path') != active_sub_path:
+            _cleanup_temp_file(prev_session.get('sub_path'))  # type: ignore[arg-type]
+        if new_sub_path and old_sub_path and old_sub_path != new_sub_path:
+            _cleanup_temp_file(old_sub_path)
+        active_sessions[ctx.guild.id] = {
+            'args': parsed_args,
+            'resolved': resolved_meta,
+            'is_live': bool(resolved_meta.get('is_live')) if resolved_meta else False,
+            'offset_s': resume_seconds or 0.0,
+            'started_mono': time.monotonic(),
+            'sub_path': active_sub_path,
+        }
         has_audio = probe.has_audio or bool(opts.audio_source)
         audio_state = (
             f'{audio_target} (split)' if opts.audio_source else (audio_target if has_audio else 'no audio track')
@@ -611,18 +718,19 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
         else:
             source_label = 'audio-only (256x144 dark)'
             fps_label = '2'
-        sub_label = ' | Sub: `on`' if temp_sub_path else ''
+        sub_label = ' | Sub: `on`' if active_sub_path else ''
         ar_label = f' | AR: `{opts.aspect_ratio}`' if opts.aspect_ratio else ''
+        seek_label = f' | At: `{int(resume_seconds // 60):02d}:{int(resume_seconds % 60):02d}`' if resume_seconds else ''
         await status_msg.edit(
             content=(
                 f'Live streaming **{label}** (`{mode_label}`)\n'
                 f'Source: `{source_label}` | '
-                f'FPS: `{fps_label}`{ar_label}{sub_label} | Audio: `{audio_state}` | Codec: `{opts.codec}` | '
+                f'FPS: `{fps_label}`{ar_label}{sub_label}{seek_label} | Audio: `{audio_state}` | Codec: `{opts.codec}` | '
                 f'DAVE ready: `{stream_client.dave_ready}`'
             )
         )
     except Exception as exc:
-        _cleanup_temp_file(temp_sub_path)
+        _cleanup_temp_file(new_sub_path)
         print(f'[LIVE] Failed to start stream: {exc}')
         if stream_client.is_connected():
             try:
@@ -655,7 +763,7 @@ async def cmd_cam(ctx: commands.Context, *, target: str = '') -> None:
     temp_sub_path: str | None = None
     try:
         temp_sub_path = await _fetch_subtitle(ctx, parsed_args.subtitle)
-        video_url, label, opts, via_ytdlp = await _prepare_stream(
+        video_url, label, opts, via_ytdlp, _ = await _prepare_stream(
             resolved_target,
             parsed_args=parsed_args,
             subtitle_path=temp_sub_path,
@@ -698,6 +806,9 @@ async def cmd_status(ctx: commands.Context) -> None:
 async def cmd_stop(ctx: commands.Context) -> None:
     if not _is_authorized(ctx) or not ctx.guild:
         return
+    old_sess = active_sessions.pop(ctx.guild.id, None)
+    if old_sess:
+        _cleanup_temp_file(old_sess.get('sub_path'))  # type: ignore[arg-type]
     stream_client = active_streams.pop(ctx.guild.id, None)
     if stream_client is not None:
         await stream_client.disconnect(force=True)
@@ -711,6 +822,9 @@ async def cmd_stop(ctx: commands.Context) -> None:
 async def cmd_leave(ctx: commands.Context) -> None:
     if not _is_authorized(ctx) or not ctx.guild:
         return
+    old_sess = active_sessions.pop(ctx.guild.id, None)
+    if old_sess:
+        _cleanup_temp_file(old_sess.get('sub_path'))  # type: ignore[arg-type]
     stream_client = active_streams.pop(ctx.guild.id, None)
     if stream_client is not None:
         await stream_client.disconnect(force=True)
