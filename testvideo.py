@@ -280,7 +280,38 @@ async def on_ready() -> None:
     print(f'Ready as {bot.user} ({bot.user.id if bot.user else "?"})')
     if DEFAULT_STREAM_URL:
         print(f'Default stream URL: {DEFAULT_STREAM_URL}')
-    print('Commands: !live [--stream|--mic] <url or query> | !cam <url or query> | !status | !stop | !leave')
+    print('Commands: !live [--stream|--mic] [url or query] | !cam <url or query> | !status | !stop | !leave')
+
+
+async def _ensure_stream_client(guild_id: int, vc: discord.VideoVoiceClient) -> discord.StreamClient:
+    existing = active_streams.get(guild_id)
+    if existing is not None and existing.is_connected() and existing.voice_client is vc:
+        return existing
+    if existing is not None:
+        active_streams.pop(guild_id, None)
+        try:
+            await existing.disconnect(force=True)
+        except Exception:
+            pass
+    stream_client = await vc.create_stream(cls=discord.StreamClient)
+    active_streams[guild_id] = stream_client
+    return stream_client
+
+
+def _make_slate_options(audio_target: str) -> discord.StreamOptions:
+    return discord.StreamOptions(
+        width=1280,
+        height=720,
+        fps=25,
+        bitrate_kbps=STREAM_OPTIONS.bitrate_kbps,
+        max_bitrate_kbps=STREAM_OPTIONS.max_bitrate_kbps,
+        codec=STREAM_OPTIONS.codec,
+        include_audio=STREAM_OPTIONS.include_audio,
+        keyframe_interval_seconds=1.0,
+        rtcp_sender_reports=STREAM_OPTIONS.rtcp_sender_reports,
+        stream_preview=STREAM_OPTIONS.stream_preview,
+        audio_target=audio_target,
+    )
 
 
 @bot.command(name='live')
@@ -293,37 +324,58 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
 
     audio_target, parsed_target = _parse_live_args(target)
     resolved_target = parsed_target or DEFAULT_STREAM_URL
-    if not resolved_target:
-        await ctx.send('Usage: `!live [--stream|--mic] <url or search query>` (or set `STREAM_URL`).')
-        return
 
     vc = await _ensure_voice(ctx)
     if vc is None:
         return
 
-    status_msg = await ctx.send(f'Preparing Go Live stream (`{audio_target}`): `{resolved_target}`')
+    slate_opts = _make_slate_options(audio_target)
+    stream_client = await _ensure_stream_client(ctx.guild.id, vc)
+
+    if not resolved_target:
+        status_msg = await ctx.send('Starting standby screen: **No Live**')
+        try:
+            await stream_client.play_slate('No Live', subtitle='Waiting for source', spinner=False, options=slate_opts)
+            await status_msg.edit(
+                content=(
+                    f'Go Live standby: **No Live** | Audio: `{audio_target}` | '
+                    f'DAVE ready: `{stream_client.dave_ready}`\n'
+                    'Send `!live <url or search query>` to switch seamlessly.'
+                )
+            )
+        except Exception as exc:
+            print(f'[LIVE] Failed to start standby slate: {exc}')
+            await status_msg.edit(content='Failed to start standby screen. Check terminal logs.')
+        return
+
+    status_msg = await ctx.send(f'Loading Go Live stream (`{audio_target}`): `{resolved_target}`')
     try:
+        # Show the animated spinner immediately while resolving and starting the target source.
+        await stream_client.play_slate('Loading...', spinner=True, options=slate_opts)
         video_url, label, opts, via_ytdlp = await _prepare_stream(resolved_target, audio_target=audio_target)
-        existing = active_streams.get(ctx.guild.id)
-        if existing is not None and existing.is_connected() and existing.voice_client is vc:
-            stream_client = existing
-        else:
-            if existing is not None:
-                active_streams.pop(ctx.guild.id, None)
-                try:
-                    await existing.disconnect(force=True)
-                except Exception:
-                    pass
-            stream_client = await vc.create_stream(cls=discord.StreamClient)
-            active_streams[ctx.guild.id] = stream_client
+        live_streamer_ref: dict[str, object] = {}
+
+        async def _return_to_idle(expected: object) -> None:
+            if active_streams.get(ctx.guild.id) is not stream_client:
+                return
+            if stream_client._streamer is not expected or not stream_client.is_connected():
+                return
+            try:
+                await stream_client.play_slate('No Live', subtitle='Waiting for source', spinner=False, options=slate_opts)
+            except Exception as idle_exc:
+                print(f'[LIVE] Failed to return to No Live slate: {idle_exc}')
 
         def _after(error: Exception | None) -> None:
             if error:
                 print(f'[LIVE] Stream ended with error: {error}')
             else:
                 print('[LIVE] Stream finished.')
+            expected = live_streamer_ref.get('streamer')
+            if expected is not None and not bot.is_closed():
+                asyncio.run_coroutine_threadsafe(_return_to_idle(expected), bot.loop)
 
         probe = await stream_client.play(video_url, options=opts, after=_after)
+        live_streamer_ref['streamer'] = stream_client._streamer
         has_audio = probe.has_audio or bool(opts.audio_source)
         audio_state = (
             f'{audio_target} (split)' if opts.audio_source else (audio_target if has_audio else 'no audio track')
@@ -340,7 +392,12 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
         )
     except Exception as exc:
         print(f'[LIVE] Failed to start stream: {exc}')
-        await status_msg.edit(content='Failed to start live stream. Check terminal logs.')
+        if stream_client.is_connected():
+            try:
+                await stream_client.play_slate('No Live', subtitle='Waiting for source', spinner=False, options=slate_opts)
+            except Exception:
+                pass
+        await status_msg.edit(content='Failed to start live stream. Returned to No Live standby.')
 
 
 @bot.command(name='cam')

@@ -36,11 +36,13 @@ from .stream import Stream, StreamProtocol
 from .utils import MISSING
 from .video_player import (
     FFmpegMediaStreamer,
+    LoopingSlateStreamer,
     MediaProbeInfo,
     MediaTransportEncryptor,
     RtpMediaSender,
     StreamOptions,
     default_media_codecs,
+    generate_slate_frames,
     normalize_video_codec,
 )
 from .voice_client import VoiceClient, VoiceProtocol
@@ -233,7 +235,7 @@ class StreamClient(StreamProtocol):
         self._state = voice_client.client._connection
         self._preferred_codec: str = normalize_video_codec(preferred_codec)
         self._connection: StreamConnectionState = StreamConnectionState(self, stream)
-        self._streamer: Optional[FFmpegMediaStreamer] = None
+        self._streamer: Optional[Any] = None
         self._sender: Optional[RtpMediaSender] = None
         self._preview_task: Optional[asyncio.Task[None]] = None
         self._last_preview_upload_mono: Optional[float] = None
@@ -385,44 +387,14 @@ class StreamClient(StreamProtocol):
         self._video_enabled = True
         await self._connection.ws.video_state(video_ssrc=v_ssrc, rtx_ssrc=r_ssrc, streams=[stream_desc])
 
-    async def play(
+    def _prepare_sender(
         self,
-        source: str,
-        *,
-        options: Optional[StreamOptions] = None,
-        after: Optional[Callable[[Optional[Exception]], Any]] = None,
-    ) -> MediaProbeInfo:
-        """Start or seamlessly replace the media source on this Go Live stream."""
-        if not self.is_connected():
-            raise ClientException('Stream client is not connected.')
-
-        opts = options or StreamOptions(codec=self._preferred_codec)
-        self._preferred_codec = opts.codec
-        old_target = self._audio_target
-        audio_target = opts.audio_target
-        audio_connection: Any = self._connection
-        audio_speaking_flag = SpeakingFlags(soundshare=True).value
-        if audio_target == 'mic':
-            vc = self.voice_client
-            if not vc.is_connected() or not hasattr(vc, '_connection'):
-                raise ClientException('Voice client is not connected; cannot route audio to mic.')
-            if hasattr(vc, 'is_playing') and vc.is_playing():
-                vc.stop()
-            audio_connection = vc._connection  # type: ignore[attr-defined]
-            audio_speaking_flag = SpeakingFlags(voice=True).value
-
-        # Swap out any active FFmpeg streamer without tearing down the Go Live RTC/DAVE session.
-        self._stop_active_streamer()
-        if self._sender is not None and old_target != audio_target:
-            try:
-                await self._set_audio_speaking(False, old_target)
-            except Exception:
-                pass
-
-        if self._connection.video_codec and self._connection.video_codec.upper() != opts.codec:
-            await self._connection.ws.session_update(self.codecs)
-
+        opts: StreamOptions,
+        audio_connection: Any,
+        audio_speaking_flag: int,
+    ) -> RtpMediaSender:
         sender = self._sender
+        audio_target = opts.audio_target
         if sender is None:
             sender = RtpMediaSender(
                 self._connection,
@@ -452,6 +424,125 @@ class StreamClient(StreamProtocol):
             # Require a fresh keyframe on the new source before forwarding frames.
             sender._awaiting_keyframe = True
         self._audio_target = audio_target
+        return sender
+
+    def _resolve_audio_route(self, audio_target: str) -> Tuple[Any, int]:
+        if audio_target == 'mic':
+            vc = self.voice_client
+            if not vc.is_connected() or not hasattr(vc, '_connection'):
+                raise ClientException('Voice client is not connected; cannot route audio to mic.')
+            if hasattr(vc, 'is_playing') and vc.is_playing():
+                vc.stop()
+            return vc._connection, SpeakingFlags(voice=True).value  # type: ignore[attr-defined]
+        return self._connection, SpeakingFlags(soundshare=True).value
+
+    async def play_slate(
+        self,
+        text: str = 'No Live',
+        *,
+        subtitle: Optional[str] = None,
+        spinner: bool = False,
+        width: int = 1280,
+        height: int = 720,
+        fps: int = 25,
+        options: Optional[StreamOptions] = None,
+        upload_preview: Optional[bool] = None,
+    ) -> MediaProbeInfo:
+        """Display a looping idle or loading slate without dropping the Go Live session."""
+        if not self.is_connected():
+            raise ClientException('Stream client is not connected.')
+
+        opts = options or StreamOptions(codec=self._preferred_codec, width=width, height=height, fps=fps)
+        self._preferred_codec = opts.codec
+        old_target = self._audio_target
+        audio_target = opts.audio_target
+        audio_connection, audio_speaking_flag = self._resolve_audio_route(audio_target)
+
+        self._stop_active_streamer()
+        if self._sender is not None and old_target != audio_target:
+            try:
+                await self._set_audio_speaking(False, old_target)
+            except Exception:
+                pass
+
+        if self._connection.video_codec and self._connection.video_codec.upper() != opts.codec:
+            await self._connection.ws.session_update(self.codecs)
+
+        sender = self._prepare_sender(opts, audio_connection, audio_speaking_flag)
+        frames = await self.loop.run_in_executor(
+            None,
+            lambda: generate_slate_frames(
+                text,
+                subtitle=subtitle,
+                width=width,
+                height=height,
+                fps=fps,
+                codec=opts.codec,
+                spinner=spinner,
+                ffmpeg_executable=opts.ffmpeg_executable,
+            ),
+        )
+        streamer = LoopingSlateStreamer(
+            frames,
+            sender,
+            width=width,
+            height=height,
+            fps=fps,
+            codec=opts.codec,
+            include_audio=opts.include_audio,
+            ffmpeg_executable=opts.ffmpeg_executable,
+        )
+        self._streamer = streamer
+        sender.fps = max(1, int(round(streamer.effective_fps)))
+        baseline_frames = sender.stats['video_frames_sent']
+        await self.set_video_attributes(
+            True,
+            width=streamer.effective_width,
+            height=streamer.effective_height,
+            fps=max(1, int(round(streamer.effective_fps))),
+            max_bitrate_bps=opts.max_bitrate_kbps * 1000,
+        )
+        await self._set_audio_speaking(opts.include_audio, audio_target)
+        probe = await self.loop.run_in_executor(None, streamer.start)
+
+        should_preview = (not spinner) if upload_preview is None else upload_preview
+        if should_preview and opts.stream_preview and opts.codec == 'H264' and self.stream.is_owner():
+            self._cancel_preview_task()
+            interval_s = max(15.0, float(opts.preview_interval_seconds))
+            self._preview_task = self.loop.create_task(
+                self._preview_loop(streamer, sender, interval_s, baseline_frames=baseline_frames)
+            )
+        return probe
+
+    async def play(
+        self,
+        source: str,
+        *,
+        options: Optional[StreamOptions] = None,
+        after: Optional[Callable[[Optional[Exception]], Any]] = None,
+    ) -> MediaProbeInfo:
+        """Start or seamlessly replace the media source on this Go Live stream."""
+        if not self.is_connected():
+            raise ClientException('Stream client is not connected.')
+
+        opts = options or StreamOptions(codec=self._preferred_codec)
+        self._preferred_codec = opts.codec
+        old_target = self._audio_target
+        audio_target = opts.audio_target
+        audio_connection, audio_speaking_flag = self._resolve_audio_route(audio_target)
+
+        # Swap out any active FFmpeg streamer without tearing down the Go Live RTC/DAVE session.
+        self._stop_active_streamer()
+        if self._sender is not None and old_target != audio_target:
+            try:
+                await self._set_audio_speaking(False, old_target)
+            except Exception:
+                pass
+
+        if self._connection.video_codec and self._connection.video_codec.upper() != opts.codec:
+            await self._connection.ws.session_update(self.codecs)
+
+        sender = self._prepare_sender(opts, audio_connection, audio_speaking_flag)
 
         streamer_ref: Optional[FFmpegMediaStreamer] = None
 
@@ -502,7 +593,7 @@ class StreamClient(StreamProtocol):
 
     async def _preview_loop(
         self,
-        streamer: FFmpegMediaStreamer,
+        streamer: Any,
         sender: RtpMediaSender,
         interval_s: float,
         *,

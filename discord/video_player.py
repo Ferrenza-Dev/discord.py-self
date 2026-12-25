@@ -79,6 +79,8 @@ __all__ = (
     'MediaTransportEncryptor',
     'RtpMediaSender',
     'FFmpegMediaStreamer',
+    'generate_slate_frames',
+    'LoopingSlateStreamer',
 )
 
 _log = logging.getLogger(__name__)
@@ -98,6 +100,8 @@ _RTCP_SR_INTERVAL_S = 2.0
 _MAX_CATCHUP_S = 0.10
 _AV_START_BARRIER_TIMEOUT_S = 0.50
 _QUEUE_EOF = object()
+_SLATE_CACHE_LOCK = threading.Lock()
+_SLATE_CACHE: Dict[Tuple[Any, ...], List[bytes]] = {}
 
 VIDEO_CODEC_PROFILES: Dict[str, Tuple[int, int]] = {
     'H264': (101, 102),
@@ -1488,47 +1492,12 @@ class FFmpegMediaStreamer:
             keyframe = self._latest_keyframe
         if not keyframe:
             return None
-        width = max(160, int(max_width))
-        q_val = max(2, min(31, int(quality)))
-        cmd = [
-            self.options.ffmpeg_executable,
-            '-hide_banner',
-            '-loglevel',
-            'error',
-            '-f',
-            'h264',
-            '-i',
-            'pipe:0',
-            '-frames:v',
-            '1',
-            '-vf',
-            f"scale='min({width},iw)':-2",
-            '-q:v',
-            str(q_val),
-            '-f',
-            'image2pipe',
-            '-vcodec',
-            'mjpeg',
-            'pipe:1',
-        ]
-        try:
-            proc = subprocess.run(
-                cmd,
-                input=keyframe,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=5.0,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
-            _log.debug('Failed to render stream preview JPEG: %s', exc)
-            return None
-        if proc.returncode != 0 or not proc.stdout.startswith(b'\xff\xd8\xff'):
-            err = proc.stderr.decode('utf-8', 'replace').strip()
-            if err:
-                _log.debug('FFmpeg preview decode failed (%s): %s', proc.returncode, err[:200])
-            return None
-        return proc.stdout
+        return _decode_h264_keyframe_to_jpeg(
+            keyframe,
+            ffmpeg_executable=self.options.ffmpeg_executable,
+            max_width=max_width,
+            quality=quality,
+        )
 
     def _run_video_reader(self, stdout: BinaryIO) -> None:
         try:
@@ -1792,6 +1761,428 @@ class FFmpegMediaStreamer:
         self._cleanup_procs()
         current = threading.current_thread()
         for thread in (self._video_reader_thread, self._video_thread, self._audio_thread):
+            if thread is not None and thread is not current and thread.is_alive():
+                thread.join(timeout=2.0)
+        self._finished = True
+
+
+def _decode_h264_keyframe_to_jpeg(
+    keyframe: bytes,
+    *,
+    ffmpeg_executable: str = 'ffmpeg',
+    max_width: int = 560,
+    quality: int = 6,
+) -> Optional[bytes]:
+    width = max(160, int(max_width))
+    q_val = max(2, min(31, int(quality)))
+    cmd = [
+        ffmpeg_executable,
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-f',
+        'h264',
+        '-i',
+        'pipe:0',
+        '-frames:v',
+        '1',
+        '-vf',
+        f"scale='min({width},iw)':-2",
+        '-q:v',
+        str(q_val),
+        '-f',
+        'image2pipe',
+        '-vcodec',
+        'mjpeg',
+        'pipe:1',
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=keyframe,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=5.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        _log.debug('Failed to render stream preview JPEG: %s', exc)
+        return None
+    if proc.returncode != 0 or not proc.stdout.startswith(b'\xff\xd8\xff'):
+        err = proc.stderr.decode('utf-8', 'replace').strip()
+        if err:
+            _log.debug('FFmpeg preview decode failed (%s): %s', proc.returncode, err[:200])
+        return None
+    return proc.stdout
+
+
+def _escape_drawtext(text: str) -> str:
+    return text.replace('\\', '\\\\').replace(':', r'\:').replace("'", r"\'").replace('%', r'\%')
+
+
+def _build_slate_ffmpeg_cmd(
+    *,
+    ffmpeg_executable: str,
+    text: str,
+    subtitle: Optional[str],
+    width: int,
+    height: int,
+    fps: int,
+    codec: str,
+    spinner: bool,
+    duration_seconds: float,
+    with_text: bool,
+) -> List[str]:
+    gop = max(1, int(round(fps * duration_seconds)))
+    cmd = [ffmpeg_executable, '-y', '-hide_banner', '-loglevel', 'error']
+    cmd.extend(['-f', 'lavfi', '-i', f'color=c=#111318:s={width}x{height}:r={fps}:d={duration_seconds:.2f}'])
+
+    if spinner:
+        ring = max(64, min(140, int(round(min(width, height) * 0.145))))
+        ring -= ring % 2
+        cx = ring / 2.0
+        cy = ring / 2.0
+        r_in = ring * 0.317
+        r_out = ring * 0.413
+        dist = f'hypot(X-{cx},Y-{cy})'
+        angle = f'mod((atan2(Y-{cy},X-{cx})+PI)/(2*PI)-T/{duration_seconds:.2f},1)'
+        in_ring = f'between({dist},{r_in:.2f},{r_out:.2f})'
+        arc = f'pow({angle},3)'
+        r_expr = f'if({in_ring},88+154*{arc},17)'
+        g_expr = f'if({in_ring},101+142*{arc},19)'
+        b_expr = f'if({in_ring},242+3*{arc},24)'
+        a_expr = f'if({in_ring},70+185*{arc},0)'
+        ring_y = (height // 2 - int(ring * 0.83)) if with_text else ((height - ring) // 2)
+        cmd.extend(['-f', 'lavfi', '-i', f'color=c=black@0.0:s={ring}x{ring}:r={fps}:d={duration_seconds:.2f}'])
+        fc = (
+            f'[0:v]format=rgba[bg];'
+            f"[1:v]format=rgba,geq=r='{r_expr}':g='{g_expr}':b='{b_expr}':a='{a_expr}'[sp];"
+            f'[bg][sp]overlay=(W-w)/2:{ring_y}'
+        )
+        if with_text and text:
+            safe_text = _escape_drawtext(text)
+            font_sz = max(20, int(round(height * 0.056)))
+            text_y = height // 2 + int(round(height * 0.058))
+            fc += f",drawtext=text='{safe_text}':fontsize={font_sz}:fontcolor=0xF2F3F5:x=(w-text_w)/2:y={text_y}"
+        fc += ',format=yuv420p[out]'
+        cmd.extend(['-filter_complex', fc, '-map', '[out]'])
+    else:
+        bar_w = max(60, int(round(width * 0.094)))
+        bar_y = height // 2 - int(round(height * 0.08))
+        vf_parts = [f'drawbox=x=(iw-{bar_w})/2:y={bar_y}:w={bar_w}:h=4:color=0x5865F2:t=fill']
+        if with_text and text:
+            safe_text = _escape_drawtext(text)
+            font_sz = max(28, int(round(height * 0.089)))
+            vf_parts.append(
+                f"drawtext=text='{safe_text}':fontsize={font_sz}:fontcolor=0xF2F3F5:x=(w-text_w)/2:y=(h-text_h)/2-2"
+            )
+        if with_text and subtitle:
+            safe_sub = _escape_drawtext(subtitle)
+            sub_sz = max(14, int(round(height * 0.033)))
+            sub_y = height // 2 + int(round(height * 0.072))
+            vf_parts.append(
+                f"drawtext=text='{safe_sub}':fontsize={sub_sz}:fontcolor=0x949BA4:x=(w-text_w)/2:y={sub_y}"
+            )
+        vf_parts.append('format=yuv420p')
+        cmd.extend(['-vf', ','.join(vf_parts)])
+
+    if codec == 'VP8':
+        cmd.extend(
+            [
+                '-c:v',
+                'libvpx',
+                '-deadline',
+                'realtime',
+                '-cpu-used',
+                '8',
+                '-lag-in-frames',
+                '0',
+                '-b:v',
+                '600k',
+                '-g',
+                str(gop),
+                '-keyint_min',
+                str(gop),
+                '-f',
+                'ivf',
+                'pipe:1',
+            ]
+        )
+    else:
+        cmd.extend(
+            [
+                '-c:v',
+                'libx264',
+                '-preset',
+                'ultrafast',
+                '-tune',
+                'zerolatency',
+                '-profile:v',
+                'baseline',
+                '-bf',
+                '0',
+                '-pix_fmt',
+                'yuv420p',
+                '-x264-params',
+                'aud=1:repeat-headers=1:scenecut=0',
+                '-g',
+                str(gop),
+                '-keyint_min',
+                str(gop),
+                '-f',
+                'h264',
+                'pipe:1',
+            ]
+        )
+    return cmd
+
+
+def generate_slate_frames(
+    text: str = 'No Live',
+    *,
+    subtitle: Optional[str] = None,
+    width: int = 1280,
+    height: int = 720,
+    fps: int = 25,
+    codec: str = 'H264',
+    spinner: bool = False,
+    duration_seconds: float = 1.0,
+    ffmpeg_executable: str = 'ffmpeg',
+) -> List[bytes]:
+    """Generate and cache a looping encoded idle or loading slate via FFmpeg ``lavfi``."""
+    norm_codec = normalize_video_codec(codec)
+    w = max(160, int(width) - (int(width) % 2))
+    h = max(120, int(height) - (int(height) % 2))
+    safe_fps = max(1, min(60, int(fps)))
+    dur = max(0.5, min(3.0, float(duration_seconds)))
+    cache_key = (ffmpeg_executable, norm_codec, w, h, safe_fps, text, subtitle, bool(spinner), round(dur, 2))
+    with _SLATE_CACHE_LOCK:
+        cached = _SLATE_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+    stdout = b''
+    last_err = ''
+    for with_text in (True, False):
+        cmd = _build_slate_ffmpeg_cmd(
+            ffmpeg_executable=ffmpeg_executable,
+            text=text,
+            subtitle=subtitle,
+            width=w,
+            height=h,
+            fps=safe_fps,
+            codec=norm_codec,
+            spinner=spinner,
+            duration_seconds=dur,
+            with_text=with_text,
+        )
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15, check=False)
+        if proc.returncode == 0 and proc.stdout:
+            stdout = proc.stdout
+            break
+        last_err = proc.stderr.decode('utf-8', 'replace').strip()
+        if with_text:
+            _log.debug('Slate drawtext failed, retrying without text overlay: %s', last_err[:200])
+
+    if not stdout:
+        raise RuntimeError(f'Failed to generate slate frames via FFmpeg: {last_err[:300]}')
+
+    import io
+
+    stream = io.BytesIO(stdout)
+    if norm_codec == 'VP8':
+        frames = [frame for frame, _ in iter_ivf_frames(stream)]
+    else:
+        frames = list(H264AccessUnitReader(stream))
+    if not frames:
+        raise RuntimeError('FFmpeg produced no frames for slate clip')
+
+    with _SLATE_CACHE_LOCK:
+        _SLATE_CACHE[cache_key] = frames
+    return frames
+
+
+class LoopingSlateStreamer:
+    """Loops pre-encoded slate frames and Opus silence over an existing :class:`RtpMediaSender`."""
+
+    def __init__(
+        self,
+        frames: Sequence[bytes],
+        sender: RtpMediaSender,
+        *,
+        width: int = 1280,
+        height: int = 720,
+        fps: int = 25,
+        codec: str = 'H264',
+        include_audio: bool = True,
+        ffmpeg_executable: str = 'ffmpeg',
+        after: Optional[Callable[[Optional[Exception]], Any]] = None,
+    ) -> None:
+        if not frames:
+            raise ValueError('frames must not be empty')
+        self._frames = list(frames)
+        self.sender = sender
+        self.effective_width = int(width)
+        self.effective_height = int(height)
+        self.effective_fps = float(max(1, fps))
+        self.codec = normalize_video_codec(codec)
+        self.include_audio = include_audio
+        self.ffmpeg_executable = ffmpeg_executable
+        self.after = after
+        self.probe_info = MediaProbeInfo(
+            has_video=True,
+            has_audio=include_audio,
+            video_codec=self.codec.lower(),
+            audio_codec='opus' if include_audio else None,
+            width=self.effective_width,
+            height=self.effective_height,
+            fps=self.effective_fps,
+        )
+
+        self._stop_event = threading.Event()
+        self._pause_event = threading.Event()
+        self._pause_event.set()
+        self._clock_lock = threading.Lock()
+        self._clock_origin_mono: Optional[float] = None
+        self._epoch_mono: Optional[float] = None
+        self._video_thread: Optional[threading.Thread] = None
+        self._audio_thread: Optional[threading.Thread] = None
+        self._timer_acquired = False
+        self._finished = False
+        self._after_called = False
+        self._preview_keyframe: Optional[bytes] = self._frames[0] if self.codec == 'H264' else None
+
+    def is_running(self) -> bool:
+        return not self._finished and self._video_thread is not None and self._video_thread.is_alive()
+
+    def is_paused(self) -> bool:
+        return not self._pause_event.is_set()
+
+    def pause(self) -> None:
+        self._pause_event.clear()
+
+    def resume(self) -> None:
+        self._pause_event.set()
+
+    def wait_for_keyframe(self, timeout: float = 10.0) -> bool:
+        del timeout
+        return bool(self._preview_keyframe) and not self._stop_event.is_set()
+
+    def capture_preview_jpeg(self, *, max_width: int = 560, quality: int = 6) -> Optional[bytes]:
+        if self.codec != 'H264' or not self._preview_keyframe:
+            return None
+        return _decode_h264_keyframe_to_jpeg(
+            self._preview_keyframe,
+            ffmpeg_executable=self.ffmpeg_executable,
+            max_width=max_width,
+            quality=quality,
+        )
+
+    def _pace(self, media_time_s: float) -> float:
+        while not self._pause_event.is_set() and not self._stop_event.is_set():
+            time.sleep(0.05)
+            with self._clock_lock:
+                if self._epoch_mono is not None:
+                    candidate = time.monotonic() - media_time_s
+                    if candidate > self._epoch_mono:
+                        self._epoch_mono = candidate
+
+        with self._clock_lock:
+            if self._clock_origin_mono is None or self._epoch_mono is None:
+                now_init = time.monotonic()
+                self._clock_origin_mono = self.sender.start_clock(now_init)
+                self._epoch_mono = now_init
+            epoch_mono = self._epoch_mono
+            origin_mono = self._clock_origin_mono
+
+        now = time.monotonic()
+        target_mono = epoch_mono + media_time_s
+        sleep_time = target_mono - now
+        if sleep_time > 0:
+            time.sleep(sleep_time)
+        elif sleep_time < -_MAX_CATCHUP_S:
+            with self._clock_lock:
+                candidate = now - media_time_s
+                if self._epoch_mono is None or candidate > self._epoch_mono:
+                    self._epoch_mono = candidate
+                epoch_mono = self._epoch_mono
+                origin_mono = self._clock_origin_mono or epoch_mono
+
+        return max(0.0, (epoch_mono + media_time_s) - origin_mono)
+
+    def start(self) -> MediaProbeInfo:
+        if self._video_thread is not None:
+            raise RuntimeError('LoopingSlateStreamer has already been started')
+        _acquire_high_res_timer()
+        self._timer_acquired = True
+        now = time.monotonic()
+        self._clock_origin_mono = self.sender.start_clock(now)
+        self._epoch_mono = now
+        self._video_thread = threading.Thread(
+            target=self._run_video_loop,
+            daemon=True,
+            name=f'slate-video-sender:{id(self):#x}',
+        )
+        self._video_thread.start()
+        if self.include_audio:
+            self._audio_thread = threading.Thread(
+                target=self._run_audio_loop,
+                daemon=True,
+                name=f'slate-audio-sender:{id(self):#x}',
+            )
+            self._audio_thread.start()
+        return self.probe_info
+
+    def _run_video_loop(self) -> None:
+        frame_duration = 1.0 / self.effective_fps
+        frame_index = 0
+        count = len(self._frames)
+        try:
+            while not self._stop_event.is_set():
+                aligned_time_s = self._pace(frame_index * frame_duration)
+                if self._stop_event.is_set():
+                    break
+                rtp_ts = int(round(aligned_time_s * _RTP_VIDEO_CLOCK_RATE)) & 0xFFFFFFFF
+                self.sender.send_video_frame(
+                    self._frames[frame_index % count],
+                    frame_duration,
+                    rtp_timestamp=rtp_ts,
+                    media_time_s=aligned_time_s,
+                )
+                frame_index += 1
+        finally:
+            if self._timer_acquired:
+                self._timer_acquired = False
+                _release_high_res_timer()
+            self._finished = True
+            if not self._after_called and self.after is not None:
+                self._after_called = True
+                try:
+                    self.after(None)
+                except Exception:
+                    _log.exception('Error calling slate after callback')
+
+    def _run_audio_loop(self) -> None:
+        frame_duration = opus.Encoder.FRAME_LENGTH / 1000.0
+        frame_index = 0
+        while not self._stop_event.is_set():
+            aligned_time_s = self._pace(frame_index * frame_duration)
+            if self._stop_event.is_set():
+                break
+            rtp_ts = int(round(aligned_time_s * _RTP_AUDIO_CLOCK_RATE)) & 0xFFFFFFFF
+            self.sender.send_audio_packet(
+                opus.OPUS_SILENCE,
+                audio_level=RTP_AUDIO_LEVEL_SILENCE,
+                rtp_timestamp=rtp_ts,
+                media_time_s=aligned_time_s,
+            )
+            frame_index += 1
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._pause_event.set()
+        current = threading.current_thread()
+        for thread in (self._video_thread, self._audio_thread):
             if thread is not None and thread is not current and thread.is_alive():
                 thread.join(timeout=2.0)
         self._finished = True

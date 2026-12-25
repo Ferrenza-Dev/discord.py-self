@@ -37,11 +37,13 @@ from discord.stream_client import StreamClient, StreamConnectionState
 from discord.video_player import (
     FFmpegMediaStreamer,
     H264AccessUnitReader,
+    LoopingSlateStreamer,
     MediaProbeInfo,
     MediaTransportEncryptor,
     RtpMediaSender,
     StreamOptions,
     default_media_codecs,
+    generate_slate_frames,
     iter_ivf_frames,
     packetize_h264_nalus,
     packetize_vp8_frame,
@@ -756,6 +758,84 @@ class VideoStreamingTests(unittest.TestCase):
                 sc._cancel_preview_task()
             finally:
                 sc_mod.FFmpegMediaStreamer = orig  # type: ignore[assignment]
+
+        asyncio.run(_run())
+
+    def test_generate_slate_frames_idle_and_spinner(self) -> None:
+        idle = generate_slate_frames('No Live', subtitle='Waiting for source', width=640, height=360, fps=25, spinner=False)
+        self.assertGreaterEqual(len(idle), 10)
+        self.assertTrue(any((n[0] & 0x1F) == 5 for n in split_annex_b_nalus(idle[0])))
+        # Subsequent lookup returns the cached list object.
+        idle_cached = generate_slate_frames(
+            'No Live', subtitle='Waiting for source', width=640, height=360, fps=25, spinner=False
+        )
+        self.assertIs(idle, idle_cached)
+
+        loading = generate_slate_frames('Loading...', width=640, height=360, fps=25, spinner=True)
+        self.assertGreaterEqual(len(loading), 10)
+        self.assertTrue(any((n[0] & 0x1F) == 5 for n in split_annex_b_nalus(loading[0])))
+
+        sender = RtpMediaSender(object(), codec='H264', fps=25)
+        slate = LoopingSlateStreamer(idle, sender, width=640, height=360, fps=25)
+        self.assertTrue(slate.wait_for_keyframe())
+        jpeg = slate.capture_preview_jpeg(max_width=320)
+        assert jpeg is not None
+        self.assertTrue(jpeg.startswith(b'\xff\xd8\xff'))
+
+    def test_stream_client_play_slate_transitions_without_resetting_sender(self) -> None:
+        async def _run() -> None:
+            class _Conn:
+                ssrc = 6000
+                video_codec = 'H264'
+                dave_protocol_version = 0
+                dave_session = None
+                can_encrypt = True
+                secret_key = list(range(32))
+                mode = 'aead_xchacha20_poly1305_rtpsize'
+                ws = types.SimpleNamespace(
+                    speak=lambda flags: asyncio.sleep(0),
+                    video_state=lambda **kw: asyncio.sleep(0),
+                )
+
+                def is_connected(self) -> bool:
+                    return True
+
+                def get_video_ssrc(self) -> int:
+                    return 6001
+
+                def get_rtx_ssrc(self) -> int:
+                    return 6002
+
+                def send_packet(self, pkt: bytes) -> None:
+                    pass
+
+            sc = StreamClient.__new__(StreamClient)
+            sc.voice_client = types.SimpleNamespace(is_connected=lambda: True)  # type: ignore[assignment]
+            sc.loop = asyncio.get_running_loop()
+            sc._preferred_codec = 'H264'
+            sc._connection = _Conn()  # type: ignore[assignment]
+            sc.stream = types.SimpleNamespace(
+                is_owner=lambda: True,
+                create_preview=lambda img: asyncio.sleep(0),
+            )  # type: ignore[assignment]
+            sc._streamer = None
+            sc._sender = None
+            sc._preview_task = None
+            sc._last_preview_upload_mono = None
+            sc._video_enabled = False
+            sc._audio_target = 'stream'
+
+            opts = StreamOptions(width=640, height=360, fps=25, stream_preview=True)
+            await sc.play_slate('No Live', subtitle='Waiting for source', width=640, height=360, fps=25, options=opts)
+            first_sender = sc._sender
+            self.assertIsNotNone(first_sender)
+            self.assertIsNotNone(sc._preview_task)
+
+            # Transient spinner slate reuses the same sender and skips preview upload by default.
+            await sc.play_slate('Loading...', spinner=True, width=640, height=360, fps=25, options=opts)
+            self.assertIs(sc._sender, first_sender)
+            self.assertIsNone(sc._preview_task)
+            sc.stop()
 
         asyncio.run(_run())
 
