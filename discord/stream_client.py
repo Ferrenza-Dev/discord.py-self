@@ -570,7 +570,12 @@ class StreamClient(StreamProtocol):
         has_audio = (probe.has_audio or bool(opts.audio_source)) and opts.include_audio
         await self._set_audio_speaking(has_audio, audio_target)
         await self.loop.run_in_executor(None, streamer.start)
-        if opts.stream_preview and opts.codec == 'H264' and probe.has_video and self.stream.is_owner():
+        if (
+            opts.stream_preview
+            and opts.codec == 'H264'
+            and (probe.has_video or opts.audio_visualizer != 'none')
+            and self.stream.is_owner()
+        ):
             self._cancel_preview_task()
             interval_s = max(15.0, float(opts.preview_interval_seconds))
             self._preview_task = self.loop.create_task(

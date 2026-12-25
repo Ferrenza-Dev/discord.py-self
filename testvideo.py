@@ -16,6 +16,7 @@ DEFAULT_STREAM_URL = os.environ.get('STREAM_URL', '').strip()
 DEFAULT_AUDIO_TARGET = os.environ.get('AUDIO_TARGET', 'stream').strip().lower() or 'stream'
 DEFAULT_RTCP_SR = os.environ.get('RTCP_SR', '1').strip().lower() not in ('0', 'false', 'no')
 DEFAULT_STREAM_PREVIEW = os.environ.get('STREAM_PREVIEW', '1').strip().lower() not in ('0', 'false', 'no')
+DEFAULT_AUDIO_VISUALIZER = os.environ.get('AUDIO_VISUALIZER', 'bars').strip().lower() or 'bars'
 DEFAULT_USER_AGENT = (
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
     'AppleWebKit/537.36 (KHTML, like Gecko) '
@@ -92,6 +93,7 @@ STREAM_OPTIONS = discord.StreamOptions(
     live_start_index=-2,
     single_process_av=True,
     audio_target=DEFAULT_AUDIO_TARGET,
+    audio_visualizer=DEFAULT_AUDIO_VISUALIZER,
 )
 
 bot = commands.Bot(
@@ -211,6 +213,7 @@ async def _prepare_stream(target: str, *, audio_target: str = 'stream') -> tuple
             live_start_index=STREAM_OPTIONS.live_start_index,
             single_process_av=STREAM_OPTIONS.single_process_av,
             audio_target=audio_target,
+            audio_visualizer=STREAM_OPTIONS.audio_visualizer,
         )
         return target, target, base, False
 
@@ -234,6 +237,7 @@ async def _prepare_stream(target: str, *, audio_target: str = 'stream') -> tuple
         live_start_index=STREAM_OPTIONS.live_start_index,
         single_process_av=STREAM_OPTIONS.single_process_av,
         audio_target=audio_target,
+        audio_visualizer=STREAM_OPTIONS.audio_visualizer,
     )
     return str(resolved['video_url']), str(resolved['title']), opts, True
 
@@ -381,16 +385,15 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
             f'{audio_target} (split)' if opts.audio_source else (audio_target if has_audio else 'no audio track')
         )
         mode_label = 'yt-dlp' if via_ytdlp else 'direct'
-        source_label = (
-            f'{probe.video_codec or "?"} {probe.width or "?"}x{probe.height or "?"}'
-            if probe.has_video
-            else 'audio-only (256x144 dark)'
-        )
-        fps_label = (
-            (f'{probe.fps:.2f}'.rstrip('0').rstrip('.') if probe.fps else str(opts.fps))
-            if probe.has_video
-            else '2'
-        )
+        if probe.has_video:
+            source_label = f'{probe.video_codec or "?"} {probe.width or "?"}x{probe.height or "?"}'
+            fps_label = f'{probe.fps:.2f}'.rstrip('0').rstrip('.') if probe.fps else str(opts.fps)
+        elif opts.audio_visualizer != 'none':
+            source_label = f'audio-only ({opts.audio_visualizer} {opts.visualizer_width}x{opts.visualizer_height})'
+            fps_label = str(opts.visualizer_fps)
+        else:
+            source_label = 'audio-only (256x144 dark)'
+            fps_label = '2'
         await status_msg.edit(
             content=(
                 f'Live streaming **{label}** (`{mode_label}`)\n'

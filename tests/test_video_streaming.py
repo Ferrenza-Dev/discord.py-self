@@ -854,6 +854,27 @@ class VideoStreamingTests(unittest.TestCase):
         self.assertIn('0:a:0', cmd)
         self.assertIn('tcp://127.0.0.1:45680', cmd)
 
+    def test_audio_visualizer_bars_and_waves_filter_complex(self) -> None:
+        with self.assertRaises(ValueError):
+            StreamOptions(audio_visualizer='prism')
+
+        sender = RtpMediaSender(object(), codec='H264', fps=15)
+        for mode, token in (('bars', 'showfreqs='), ('waves', 'showwaves=')):
+            opts = StreamOptions(audio_visualizer=mode, visualizer_width=640, visualizer_height=360, visualizer_fps=15)
+            streamer = FFmpegMediaStreamer('http://example.com/radio/playlist.m3u8', sender, opts)
+            streamer._apply_probe(MediaProbeInfo(has_video=False, has_audio=True, audio_codec='aac'))
+            self.assertEqual(streamer.effective_width, 640)
+            self.assertEqual(streamer.effective_height, 360)
+            self.assertEqual(streamer.effective_fps, 15.0)
+            cmd = streamer._build_video_cmd(is_network=True, audio_tcp_port=45681)
+            self.assertIn('-filter_complex', cmd)
+            fc = cmd[cmd.index('-filter_complex') + 1]
+            self.assertIn('asplit=2[a_vis][a_out]', fc)
+            self.assertIn(token, fc)
+            self.assertIn('[v]', cmd)
+            self.assertIn('[a_out]', cmd)
+            self.assertNotIn('-af', cmd)
+
 
 if __name__ == '__main__':
     unittest.main()

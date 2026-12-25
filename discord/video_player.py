@@ -113,6 +113,7 @@ VIDEO_CODEC_PROFILES: Dict[str, Tuple[int, int]] = {
 
 _SUPPORTED_VIDEO_CODECS = ('H264', 'VP8')
 _SUPPORTED_AUDIO_TARGETS = ('stream', 'mic')
+_SUPPORTED_AUDIO_VISUALIZERS = ('none', 'bars', 'waves')
 
 
 def normalize_audio_target(target: str) -> str:
@@ -121,6 +122,16 @@ def normalize_audio_target(target: str) -> str:
     if lower in _SUPPORTED_AUDIO_TARGETS:
         return lower
     raise ValueError(f'Unsupported audio_target {target!r}; expected one of: {", ".join(_SUPPORTED_AUDIO_TARGETS)}')
+
+
+def normalize_audio_visualizer(mode: str) -> str:
+    """Normalize an audio-only visualizer mode to ``none``, ``bars``, or ``waves``."""
+    lower = mode.strip().lower()
+    if lower in _SUPPORTED_AUDIO_VISUALIZERS:
+        return lower
+    raise ValueError(
+        f'Unsupported audio_visualizer {mode!r}; expected one of: {", ".join(_SUPPORTED_AUDIO_VISUALIZERS)}'
+    )
 
 
 def normalize_video_codec(codec: str) -> str:
@@ -266,12 +277,23 @@ class StreamOptions:
     audio_target: str = 'stream'
     stream_preview: bool = True
     preview_interval_seconds: float = 90.0
+    audio_visualizer: str = 'none'
+    visualizer_width: int = 640
+    visualizer_height: int = 360
+    visualizer_fps: int = 15
 
     def __post_init__(self) -> None:
         self.codec = normalize_video_codec(self.codec)
         self.audio_target = normalize_audio_target(self.audio_target)
+        self.audio_visualizer = normalize_audio_visualizer(self.audio_visualizer)
         if self.preview_interval_seconds <= 0:
             raise ValueError('preview_interval_seconds must be positive')
+        if self.visualizer_width < 160 or self.visualizer_height < 120:
+            raise ValueError('visualizer dimensions must be at least 160x120')
+        if not 1 <= self.visualizer_fps <= 60:
+            raise ValueError('visualizer_fps must be between 1 and 60')
+        self.visualizer_width -= self.visualizer_width % 2
+        self.visualizer_height -= self.visualizer_height % 2
         if self.width <= 0 or self.height <= 0:
             raise ValueError('width and height must be positive integers')
         if self.fps <= 0:
@@ -1099,12 +1121,17 @@ class FFmpegMediaStreamer:
         self._audio_only_fallback = False
 
         if not info.has_video and info.has_audio:
-            # 256x144 @ 2 fps (16x9 macroblocks, no cropping) keeps decoders happy at ~3 kbps.
             self._audio_only_fallback = True
             self._preserve_native_fps = True
-            self.effective_width = 256
-            self.effective_height = 144
-            self.effective_fps = 2.0
+            if opts.audio_visualizer != 'none':
+                self.effective_width = opts.visualizer_width
+                self.effective_height = opts.visualizer_height
+                self.effective_fps = float(opts.visualizer_fps)
+            else:
+                # 256x144 @ 2 fps (16x9 macroblocks, no cropping) keeps decoders happy at ~3 kbps.
+                self.effective_width = 256
+                self.effective_height = 144
+                self.effective_fps = 2.0
             return
 
         if not opts.match_source:
@@ -1168,10 +1195,39 @@ class FFmpegMediaStreamer:
         args.extend(['-i', input_source])
         return args
 
+    def _build_visualizer_filter(self, *, split_audio: bool) -> str:
+        opts = self.options
+        w = self.effective_width
+        h = self.effective_height
+        if split_audio:
+            prefix = '[0:a:0]aresample=async=1:first_pts=0,asplit=2[a_vis][a_out];'
+        else:
+            prefix = '[0:a:0]aresample=async=1:first_pts=0[a_vis];'
+        if opts.audio_visualizer == 'waves':
+            return f'{prefix}[a_vis]showwaves=s={w}x{h}:mode=cline:colors=0x5865F2:scale=sqrt,format=yuv420p[v]'
+        inner_w = max(128, w - 48)
+        inner_w -= inner_w % 2
+        inner_h = max(96, h - 64)
+        inner_h -= inner_h % 2
+        return (
+            f'{prefix}[a_vis]showfreqs=s={inner_w}x{inner_h}:mode=bar:cmode=combined:'
+            f'fscale=log:ascale=cbrt:averaging=1:colors=0x5865F2:win_size=512,'
+            f'pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:color=black,format=yuv420p[v]'
+        )
+
     def _build_video_output_args(self) -> List[str]:
         opts = self.options
         if self._audio_only_fallback:
-            args = ['-map', '1:v:0', '-an', '-vf', 'format=yuv420p', '-fps_mode', 'cfr']
+            use_vis = opts.audio_visualizer != 'none'
+            gop = max(1, int(round(self.effective_fps)))
+            if use_vis:
+                args = ['-map', '[v]', '-an', '-fps_mode', 'cfr', '-r', str(gop)]
+                target_br = min(opts.bitrate_kbps, 450)
+                max_br = min(opts.max_bitrate_kbps, 750)
+                br_args = ['-b:v', f'{target_br}k', '-maxrate', f'{max_br}k', '-bufsize', f'{max_br * 2}k']
+            else:
+                args = ['-map', '1:v:0', '-an', '-vf', 'format=yuv420p', '-fps_mode', 'cfr']
+                br_args = []
             if opts.codec == 'VP8':
                 args.extend(
                     [
@@ -1183,12 +1239,11 @@ class FFmpegMediaStreamer:
                         '8',
                         '-lag-in-frames',
                         '0',
-                        '-b:v',
-                        '20k',
+                        *(br_args or ['-b:v', '20k']),
                         '-g',
-                        '2',
+                        str(gop),
                         '-keyint_min',
-                        '2',
+                        str(gop),
                         '-f',
                         'ivf',
                         'pipe:1',
@@ -1209,10 +1264,11 @@ class FFmpegMediaStreamer:
                         '0',
                         '-x264-params',
                         'aud=1:repeat-headers=1:scenecut=0',
+                        *br_args,
                         '-g',
-                        '2',
+                        str(gop),
                         '-keyint_min',
-                        '2',
+                        str(gop),
                         '-f',
                         'h264',
                         'pipe:1',
@@ -1347,6 +1403,29 @@ class FFmpegMediaStreamer:
 
     def _build_video_cmd(self, is_network: bool, *, audio_tcp_port: Optional[int] = None) -> List[str]:
         cmd = self._build_common_input_args(is_network)
+        use_vis = self._audio_only_fallback and self.options.audio_visualizer != 'none'
+        if use_vis:
+            split_audio = audio_tcp_port is not None
+            cmd.extend(['-filter_complex', self._build_visualizer_filter(split_audio=split_audio)])
+            cmd.extend(self._build_video_output_args())
+            if audio_tcp_port is not None:
+                extra = list(self.options.extra_audio_options) if self.options.extra_audio_options else []
+                cmd.extend(
+                    [
+                        '-map',
+                        '[a_out]',
+                        '-vn',
+                        '-f',
+                        's16le',
+                        '-ar',
+                        str(_RTP_AUDIO_CLOCK_RATE),
+                        '-ac',
+                        '2',
+                        *extra,
+                        f'tcp://127.0.0.1:{audio_tcp_port}',
+                    ]
+                )
+            return cmd
         if self._audio_only_fallback:
             cmd.extend(['-f', 'lavfi', '-i', 'color=c=#111318:s=256x144:r=2'])
         cmd.extend(self._build_video_output_args())
