@@ -409,6 +409,12 @@ class StreamClient(StreamProtocol):
         )
         self._sender = sender
 
+        def _wrapped_after(error: Optional[Exception]) -> None:
+            if self.loop.is_running() and not self.loop.is_closed():
+                asyncio.run_coroutine_threadsafe(self._clear_media_state(), self.loop)
+            if after is not None:
+                after(error)
+
         streamer = FFmpegMediaStreamer(source, sender, opts, after=_wrapped_after)
         self._streamer = streamer
         probe = await self.loop.run_in_executor(None, streamer.probe)
