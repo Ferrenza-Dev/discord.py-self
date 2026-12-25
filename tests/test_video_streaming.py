@@ -208,6 +208,8 @@ class VideoStreamingTests(unittest.TestCase):
         hls_args = hls._build_common_input_args(is_network=True)
         self.assertNotIn('-reconnect', hls_args)
         self.assertNotIn('-reconnect_streamed', hls_args)
+        self.assertIn('-reconnect_on_network_error', hls_args)
+        self.assertIn('-rw_timeout', hls_args)
 
         direct = FFmpegMediaStreamer('https://example.com/live/stream.ts', dummy_sender)
         direct_args = direct._build_common_input_args(is_network=True)
@@ -992,10 +994,10 @@ class VideoStreamingTests(unittest.TestCase):
 
         sender = RtpMediaSender(object(), codec='H264', fps=60)
         cases = (
-            (854, 480, 30.0, '1000k', '1600k'),
-            (1280, 720, 30.0, '2000k', '3200k'),
-            (1920, 1080, 25.0, '2800k', '4000k'),
-            (1920, 1080, 60.0, '3500k', '4500k'),
+            (854, 480, 30.0, '900k', '1400k'),
+            (1280, 720, 30.0, '1800k', '2600k'),
+            (1920, 1080, 25.0, '2300k', '3200k'),
+            (1920, 1080, 60.0, '3000k', '4000k'),
         )
         for w, h, fps, exp_br, exp_max in cases:
             opts = StreamOptions(width=1920, height=1080, fps=60, match_source=True, auto_bitrate=True)

@@ -17,6 +17,24 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import discord
 from discord.ext import commands
 
+
+def _load_env_file(path: str = '.env') -> None:
+    if not os.path.isfile(path):
+        return
+    with open(path, 'r', encoding='utf-8') as handle:
+        for line in handle:
+            line = line.strip()
+            if not line or line.startswith('#') or '=' not in line:
+                continue
+            key, value = line.split('=', 1)
+            key = key.strip()
+            value = value.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = value
+
+
+_load_env_file()
+
 DEFAULT_STREAM_URL = os.environ.get('STREAM_URL', '').strip()
 DEFAULT_AUDIO_TARGET = os.environ.get('AUDIO_TARGET', 'stream').strip().lower() or 'stream'
 DEFAULT_RTCP_SR = os.environ.get('RTCP_SR', '1').strip().lower() not in ('0', 'false', 'no')
@@ -70,23 +88,6 @@ class LiveCommandArgs:
     preset: str | None = None
     has_flags: bool = False
 
-
-def _load_env_file(path: str = '.env') -> None:
-    if not os.path.isfile(path):
-        return
-    with open(path, 'r', encoding='utf-8') as handle:
-        for line in handle:
-            line = line.strip()
-            if not line or line.startswith('#') or '=' not in line:
-                continue
-            key, value = line.split('=', 1)
-            key = key.strip()
-            value = value.strip().strip('"').strip("'")
-            if key and key not in os.environ:
-                os.environ[key] = value
-
-
-_load_env_file()
 
 TOKEN = os.environ.get('DISCORD_TOKEN', '').strip()
 if not TOKEN:
@@ -561,6 +562,11 @@ async def _ensure_voice(ctx: commands.Context) -> discord.VideoVoiceClient | Non
 @bot.event
 async def on_ready() -> None:
     print(f'Ready as {bot.user} ({bot.user.id if bot.user else "?"})')
+    print(
+        f'Config: {STREAM_OPTIONS.encoder_preset}/{STREAM_OPTIONS.video_profile} | '
+        f'auto_bitrate={STREAM_OPTIONS.auto_bitrate} | RTCP_SR={STREAM_OPTIONS.rtcp_sender_reports} | '
+        f'preview={STREAM_OPTIONS.stream_preview} | visualizer={STREAM_OPTIONS.audio_visualizer}'
+    )
     if DEFAULT_STREAM_URL:
         print(f'Default stream URL: {DEFAULT_STREAM_URL}')
     print('Commands: !live [--stream|--mic] [url or query] | !cam <url or query> | !status | !stop | !leave')

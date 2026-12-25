@@ -97,7 +97,7 @@ _PLAYLIST_URL_RE = re.compile(r'\.(?:m3u8?|mpd)(?:$|[?#])', re.IGNORECASE)
 _VIDEO_QUEUE_MAXSIZE = 150
 _AUDIO_TCP_RCVBUF = 2 * 1024 * 1024
 _RTCP_SR_INTERVAL_S = 2.0
-_MAX_CATCHUP_S = 0.10
+_MAX_CATCHUP_S = 0.06
 _AV_START_BARRIER_TIMEOUT_S = 0.50
 _RTX_CACHE_MAX_PACKETS = 1024
 _QUEUE_EOF = object()
@@ -269,12 +269,12 @@ def _recommended_bitrate_kbps(width: int, height: int, fps: float) -> Tuple[int,
     """Return balanced (target_kbps, max_kbps) for the effective output dimensions and FPS."""
     px_per_sec = max(1, width) * max(1, height) * max(1.0, fps)
     if px_per_sec <= 16_000_000:
-        return 1000, 1600
+        return 900, 1400
     if px_per_sec <= 32_000_000:
-        return 2000, 3200
+        return 1800, 2600
     if px_per_sec <= 65_000_000:
-        return 2800, 4000
-    return 3500, 4500
+        return 2300, 3200
+    return 3000, 4000
 
 
 def _parse_fps(raw: Optional[str]) -> Optional[float]:
@@ -1217,21 +1217,24 @@ class RtpMediaSender:
         packets_sent = 0
         bytes_sent = 0
         total_chunks = len(chunks)
-        # Spread large IDR/frame bursts smoothly across the frame slot to reduce router/ISP packet drops.
-        group_size = 1 if total_chunks >= 16 else 2
+        # Spread large IDR/frame bursts smoothly while releasing the GIL so audio and RTCP stay responsive.
+        group_size = 4
         pace_step_s = 0.0
         pace_next = 0.0
-        if total_chunks >= 6:
+        if total_chunks >= 8:
             steps = max(1, (total_chunks + group_size - 1) // group_size - 1)
-            spread_s = min(0.018, max(0.003, frame_duration_s * 0.72))
+            spread_s = min(0.012, max(0.002, frame_duration_s * 0.50))
             pace_step_s = spread_s / steps
             pace_next = time.perf_counter()
 
         for idx, (rtp_payload, is_last) in enumerate(chunks):
             if pace_step_s > 0.0 and idx > 0 and (idx % group_size) == 0:
                 pace_next += pace_step_s
+                rem = pace_next - time.perf_counter()
+                if rem > 0.0015:
+                    time.sleep(rem - 0.0005)
                 while time.perf_counter() < pace_next:
-                    pass
+                    time.sleep(0)
             self.video_seq = (self.video_seq + 1) & 0xFFFF
             byte0 = 0x90 if use_ext else 0x80
             byte1 = pt | (0x80 if is_last else 0x00)
@@ -1483,9 +1486,16 @@ class FFmpegMediaStreamer:
         input_source = source or self.source
         args: List[str] = [opts.ffmpeg_executable, '-hide_banner', '-loglevel', 'warning']
         is_playlist = bool(_PLAYLIST_URL_RE.search(input_source))
+        is_http = input_source.lower().startswith(('http://', 'https://'))
+        if is_http:
+            args.extend(['-rw_timeout', '15000000'])
         if is_network and not is_playlist:
             # Applying HTTP reconnect flags to HLS/DASH playlists loops on playlist EOF in FFmpeg.
             args.extend(['-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5'])
+            if is_http:
+                args.extend(['-reconnect_on_network_error', '1'])
+        elif is_http and is_playlist:
+            args.extend(['-reconnect_on_network_error', '1', '-reconnect_delay_max', '5'])
         elif not is_network:
             args.append('-re')
         if is_network and is_playlist and opts.live_start_index is not None:
