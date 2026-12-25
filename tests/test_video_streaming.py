@@ -405,6 +405,149 @@ class VideoStreamingTests(unittest.TestCase):
         self.assertGreaterEqual(aligned_video, 0.55)
         self.assertAlmostEqual(aligned_video, aligned_audio, delta=0.05)
 
+    def test_audio_target_routes_audio_to_separate_connection(self) -> None:
+        self.assertEqual(StreamOptions().audio_target, 'stream')
+        self.assertEqual(StreamOptions(audio_target=' MIC ').audio_target, 'mic')
+        with self.assertRaises(ValueError):
+            StreamOptions(audio_target='speaker')
+
+        video_pkts: list[bytes] = []
+        audio_pkts: list[bytes] = []
+        v_key = list(range(32))
+        a_key = list(range(10, 42))
+        v_enc = MediaTransportEncryptor(v_key, 'aead_xchacha20_poly1305_rtpsize')
+        a_enc = MediaTransportEncryptor(a_key, 'aead_xchacha20_poly1305_rtpsize')
+
+        class _Conn:
+            def __init__(self, ssrc: int, enc: MediaTransportEncryptor, sink: list[bytes]) -> None:
+                self.ssrc = ssrc
+                self.video_codec = 'H264'
+                self.dave_protocol_version = 0
+                self.dave_session = None
+                self.can_encrypt = False
+                self._enc = enc
+                self._sink = sink
+
+            def get_video_ssrc(self) -> int:
+                return self.ssrc + 1
+
+            def get_transport_encryptor(self) -> MediaTransportEncryptor:
+                return self._enc
+
+            def send_packet(self, pkt: bytes) -> None:
+                self._sink.append(pkt)
+
+        video_conn = _Conn(2000, v_enc, video_pkts)
+        mic_conn = _Conn(3000, a_enc, audio_pkts)
+        sender = RtpMediaSender(
+            video_conn,
+            codec='H264',
+            fps=25,
+            speaking_flag=2,
+            audio_connection=mic_conn,
+            audio_speaking_flag=1,
+            rtcp_sender_reports=True,
+        )
+        sender.send_video_frame(b'\x00\x00\x00\x01\x65\x88\x84\x00\x10', 0.04, rtp_timestamp=3600, media_time_s=0.04)
+        sender.send_audio_packet(b'\xf8\xff\xfe', rtp_timestamp=1920, media_time_s=0.04)
+
+        self.assertEqual(len(video_pkts), 2)  # 1 RTP video + 1 RTCP video SR
+        self.assertEqual(len(audio_pkts), 2)  # 1 RTP audio + 1 RTCP audio SR
+        self.assertEqual(struct.unpack('>I', video_pkts[0][8:12])[0], 2001)
+        self.assertEqual(struct.unpack('>I', audio_pkts[0][8:12])[0], 3000)
+        self.assertEqual(struct.unpack('>I', video_pkts[1][4:8])[0], 2001)
+        self.assertEqual(struct.unpack('>I', audio_pkts[1][4:8])[0], 3000)
+
+    def test_stream_client_audio_target_mic_uses_voice_client_speaking(self) -> None:
+        async def _run() -> None:
+            events: list[tuple[str, object]] = []
+
+            class _FakeConn:
+                def __init__(self, ssrc: int) -> None:
+                    self.ssrc = ssrc
+                    self.video_codec = 'H264'
+                    self.dave_protocol_version = 0
+                    self.dave_session = None
+                    self.can_encrypt = False
+                    self.secret_key = list(range(32))
+                    self.mode = 'aead_xchacha20_poly1305_rtpsize'
+                    self.ws = types.SimpleNamespace(
+                        speak=lambda flags: _record(('stream_speak', flags.value)),
+                        video_state=lambda **kw: _record(('video_state', kw)),
+                    )
+
+                def is_connected(self) -> bool:
+                    return True
+
+                def get_video_ssrc(self) -> int:
+                    return self.ssrc + 1
+
+                def get_rtx_ssrc(self) -> int:
+                    return self.ssrc + 2
+
+                def send_packet(self, pkt: bytes) -> None:
+                    pass
+
+            async def _record(item: tuple[str, object]) -> None:
+                events.append(item)
+
+            fake_vc = types.SimpleNamespace(
+                _connection=_FakeConn(5000),
+                sequence=123,
+                is_connected=lambda: True,
+                is_playing=lambda: False,
+                stop=lambda: events.append(('vc_stop', True)),
+                update_speaking_state=lambda flags: _record(('mic_speak', flags.value)),
+            )
+
+            class _FakeStreamer:
+                def __init__(self, source, sender, options, after=None) -> None:
+                    self.sender = sender
+                    self.effective_width = 1280
+                    self.effective_height = 720
+                    self.effective_fps = 25.0
+                    self._after = after
+
+                def probe(self) -> MediaProbeInfo:
+                    return MediaProbeInfo(has_video=True, has_audio=True, width=1280, height=720, fps=25.0)
+
+                def start(self) -> None:
+                    events.append(('start', self.sender.audio_connection.ssrc))
+
+                def stop(self) -> None:
+                    pass
+
+                def is_running(self) -> bool:
+                    return False
+
+            sc = StreamClient.__new__(StreamClient)
+            sc.voice_client = fake_vc  # type: ignore[assignment]
+            sc.loop = asyncio.get_running_loop()
+            sc._preferred_codec = 'H264'
+            sc._connection = _FakeConn(7000)  # type: ignore[assignment]
+            sc._streamer = None
+            sc._sender = None
+            sc._video_enabled = False
+            sc._audio_target = 'stream'
+
+            import discord.stream_client as sc_mod
+
+            orig_streamer = sc_mod.FFmpegMediaStreamer
+            sc_mod.FFmpegMediaStreamer = _FakeStreamer  # type: ignore[assignment]
+            try:
+                await sc.play('https://example.com/live.m3u8', options=StreamOptions(audio_target='mic'))
+                self.assertEqual(sc._audio_target, 'mic')
+                self.assertEqual(sc._sender.audio_seq, 123)  # type: ignore[union-attr]
+                self.assertIn(('start', 5000), events)
+                self.assertIn(('mic_speak', 1), events)
+                self.assertFalse(any(k == 'stream_speak' for k, _ in events))
+                await sc._clear_media_state('mic')
+                self.assertIn(('mic_speak', 0), events)
+            finally:
+                sc_mod.FFmpegMediaStreamer = orig_streamer  # type: ignore[assignment]
+
+        asyncio.run(_run())
+
 
 if __name__ == '__main__':
     unittest.main()

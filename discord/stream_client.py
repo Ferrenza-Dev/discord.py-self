@@ -236,6 +236,7 @@ class StreamClient(StreamProtocol):
         self._streamer: Optional[FFmpegMediaStreamer] = None
         self._sender: Optional[RtpMediaSender] = None
         self._video_enabled: bool = False
+        self._audio_target: str = 'stream'
 
     @property
     def channel(self) -> Any:
@@ -284,6 +285,7 @@ class StreamClient(StreamProtocol):
             'mode': None if self._connection.mode is MISSING else self._connection.mode,
             'ssrc': None if self._connection.ssrc is MISSING else self._connection.ssrc,
             'video_ssrc': None if self._connection.ssrc is MISSING else self.video_ssrc,
+            'audio_target': self._audio_target,
             **(sender.stats if sender is not None else {}),
         }
 
@@ -396,6 +398,18 @@ class StreamClient(StreamProtocol):
 
         opts = options or StreamOptions(codec=self._preferred_codec)
         self._preferred_codec = opts.codec
+        audio_target = opts.audio_target
+        audio_connection: Any = self._connection
+        audio_speaking_flag = SpeakingFlags(soundshare=True).value
+        if audio_target == 'mic':
+            vc = self.voice_client
+            if not vc.is_connected() or not hasattr(vc, '_connection'):
+                raise ClientException('Voice client is not connected; cannot route audio to mic.')
+            if hasattr(vc, 'is_playing') and vc.is_playing():
+                vc.stop()
+            audio_connection = vc._connection  # type: ignore[attr-defined]
+            audio_speaking_flag = SpeakingFlags(voice=True).value
+
         if self._connection.video_codec and self._connection.video_codec.upper() != opts.codec:
             await self._connection.ws.session_update(self.codecs)
 
@@ -406,12 +420,17 @@ class StreamClient(StreamProtocol):
             mtu=opts.mtu,
             speaking_flag=SpeakingFlags(soundshare=True).value,
             rtcp_sender_reports=opts.rtcp_sender_reports,
+            audio_connection=audio_connection,
+            audio_speaking_flag=audio_speaking_flag,
         )
+        if audio_target == 'mic':
+            sender.audio_seq = getattr(self.voice_client, 'sequence', 0)
         self._sender = sender
+        self._audio_target = audio_target
 
         def _wrapped_after(error: Optional[Exception]) -> None:
             if self.loop.is_running() and not self.loop.is_closed():
-                asyncio.run_coroutine_threadsafe(self._clear_media_state(), self.loop)
+                asyncio.run_coroutine_threadsafe(self._clear_media_state(audio_target), self.loop)
             if after is not None:
                 after(error)
 
@@ -428,15 +447,26 @@ class StreamClient(StreamProtocol):
         )
         await self.loop.run_in_executor(None, streamer.start)
         if (probe.has_audio or bool(opts.audio_source)) and opts.include_audio:
-            await self.set_speaking(True, soundshare=True)
+            await self._set_audio_speaking(True, audio_target)
         return probe
 
-    async def _clear_media_state(self) -> None:
-        if self.is_connected():
+    async def _set_audio_speaking(self, speaking: bool, audio_target: str) -> None:
+        if audio_target == 'mic':
+            vc = self.voice_client
+            if vc.is_connected() and hasattr(vc, 'update_speaking_state'):
+                flags = SpeakingFlags(voice=True) if speaking else SpeakingFlags.none()
+                await vc.update_speaking_state(flags)  # type: ignore[attr-defined]
+            return
+        await self.set_speaking(speaking, soundshare=True)
+
+    async def _clear_media_state(self, audio_target: Optional[str] = None) -> None:
+        target = self._audio_target if audio_target is None else audio_target
+        if target == 'mic' or self.is_connected():
             try:
-                await self.set_speaking(False)
+                await self._set_audio_speaking(False, target)
             except Exception:
                 pass
+        if self.is_connected():
             try:
                 await self.set_video_attributes(False)
             except Exception:
@@ -456,7 +486,7 @@ class StreamClient(StreamProtocol):
         if streamer is not None:
             streamer.stop()
         if self._video_enabled and self.is_connected() and self.loop.is_running() and not self.loop.is_closed():
-            asyncio.run_coroutine_threadsafe(self._clear_media_state(), self.loop)
+            asyncio.run_coroutine_threadsafe(self._clear_media_state(self._audio_target), self.loop)
             self._video_enabled = False
 
 

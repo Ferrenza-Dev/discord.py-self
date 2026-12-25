@@ -13,6 +13,7 @@ import discord
 from discord.ext import commands
 
 DEFAULT_STREAM_URL = os.environ.get('STREAM_URL', '').strip()
+DEFAULT_AUDIO_TARGET = os.environ.get('AUDIO_TARGET', 'stream').strip().lower() or 'stream'
 DEFAULT_USER_AGENT = (
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
     'AppleWebKit/537.36 (KHTML, like Gecko) '
@@ -86,6 +87,7 @@ STREAM_OPTIONS = discord.StreamOptions(
     match_source=True,
     live_start_index=-2,
     single_process_av=True,
+    audio_target=DEFAULT_AUDIO_TARGET,
 )
 
 bot = commands.Bot(
@@ -186,9 +188,25 @@ def _resolve_with_ytdlp_sync(target: str) -> dict[str, object]:
     }
 
 
-async def _prepare_stream(target: str) -> tuple[str, str, discord.StreamOptions, bool]:
+async def _prepare_stream(target: str, *, audio_target: str = 'stream') -> tuple[str, str, discord.StreamOptions, bool]:
     if not _should_use_ytdlp(target):
-        return target, target, STREAM_OPTIONS, False
+        base = discord.StreamOptions(
+            width=STREAM_OPTIONS.width,
+            height=STREAM_OPTIONS.height,
+            fps=STREAM_OPTIONS.fps,
+            bitrate_kbps=STREAM_OPTIONS.bitrate_kbps,
+            max_bitrate_kbps=STREAM_OPTIONS.max_bitrate_kbps,
+            codec=STREAM_OPTIONS.codec,
+            hardware_acceleration=STREAM_OPTIONS.hardware_acceleration,
+            include_audio=STREAM_OPTIONS.include_audio,
+            keyframe_interval_seconds=STREAM_OPTIONS.keyframe_interval_seconds,
+            user_agent=STREAM_OPTIONS.user_agent,
+            match_source=STREAM_OPTIONS.match_source,
+            live_start_index=STREAM_OPTIONS.live_start_index,
+            single_process_av=STREAM_OPTIONS.single_process_av,
+            audio_target=audio_target,
+        )
+        return target, target, base, False
 
     resolved = await asyncio.to_thread(_resolve_with_ytdlp_sync, target)
 
@@ -207,8 +225,23 @@ async def _prepare_stream(target: str) -> tuple[str, str, discord.StreamOptions,
         match_source=True,
         live_start_index=STREAM_OPTIONS.live_start_index,
         single_process_av=STREAM_OPTIONS.single_process_av,
+        audio_target=audio_target,
     )
     return str(resolved['video_url']), str(resolved['title']), opts, True
+
+
+def _parse_live_args(raw: str) -> tuple[str, str]:
+    stripped = raw.strip()
+    audio_target = STREAM_OPTIONS.audio_target
+    if stripped.startswith('--mic '):
+        return 'mic', stripped[6:].strip()
+    if stripped == '--mic':
+        return 'mic', ''
+    if stripped.startswith('--stream '):
+        return 'stream', stripped[9:].strip()
+    if stripped == '--stream':
+        return 'stream', ''
+    return audio_target, stripped
 
 
 async def _ensure_voice(ctx: commands.Context) -> discord.VideoVoiceClient | None:
@@ -239,7 +272,7 @@ async def on_ready() -> None:
     print(f'Ready as {bot.user} ({bot.user.id if bot.user else "?"})')
     if DEFAULT_STREAM_URL:
         print(f'Default stream URL: {DEFAULT_STREAM_URL}')
-    print('Commands: !live <url or query> | !cam <url or query> | !status | !stop | !leave')
+    print('Commands: !live [--stream|--mic] <url or query> | !cam <url or query> | !status | !stop | !leave')
 
 
 @bot.command(name='live')
@@ -250,9 +283,10 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
         await ctx.send('Run this command inside a guild.')
         return
 
-    resolved_target = target.strip() or DEFAULT_STREAM_URL
+    audio_target, parsed_target = _parse_live_args(target)
+    resolved_target = parsed_target or DEFAULT_STREAM_URL
     if not resolved_target:
-        await ctx.send('Usage: `!live <url or search query>` (or set `STREAM_URL`).')
+        await ctx.send('Usage: `!live [--stream|--mic] <url or search query>` (or set `STREAM_URL`).')
         return
 
     vc = await _ensure_voice(ctx)
@@ -266,9 +300,9 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
         except Exception:
             pass
 
-    status_msg = await ctx.send(f'Preparing Go Live stream: `{resolved_target}`')
+    status_msg = await ctx.send(f'Preparing Go Live stream (`{audio_target}`): `{resolved_target}`')
     try:
-        video_url, label, opts, via_ytdlp = await _prepare_stream(resolved_target)
+        video_url, label, opts, via_ytdlp = await _prepare_stream(resolved_target, audio_target=audio_target)
         stream_client: discord.StreamClient = await vc.create_stream(cls=discord.StreamClient)
         active_streams[ctx.guild.id] = stream_client
 
@@ -280,7 +314,9 @@ async def cmd_live(ctx: commands.Context, *, target: str = '') -> None:
 
         probe = await stream_client.play(video_url, options=opts, after=_after)
         has_audio = probe.has_audio or bool(opts.audio_source)
-        audio_state = 'enabled (split)' if opts.audio_source else ('enabled' if has_audio else 'no audio track')
+        audio_state = (
+            f'{audio_target} (split)' if opts.audio_source else (audio_target if has_audio else 'no audio track')
+        )
         mode_label = 'yt-dlp' if via_ytdlp else 'direct'
         fps_label = f'{probe.fps:.2f}'.rstrip('0').rstrip('.') if probe.fps else str(opts.fps)
         await status_msg.edit(

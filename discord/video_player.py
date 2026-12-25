@@ -108,6 +108,15 @@ VIDEO_CODEC_PROFILES: Dict[str, Tuple[int, int]] = {
 }
 
 _SUPPORTED_VIDEO_CODECS = ('H264', 'VP8')
+_SUPPORTED_AUDIO_TARGETS = ('stream', 'mic')
+
+
+def normalize_audio_target(target: str) -> str:
+    """Normalize an audio output route to ``stream`` or ``mic``."""
+    lower = target.strip().lower()
+    if lower in _SUPPORTED_AUDIO_TARGETS:
+        return lower
+    raise ValueError(f'Unsupported audio_target {target!r}; expected one of: {", ".join(_SUPPORTED_AUDIO_TARGETS)}')
 
 
 def normalize_video_codec(codec: str) -> str:
@@ -250,9 +259,11 @@ class StreamOptions:
     match_source: bool = False
     live_start_index: Optional[int] = -2
     single_process_av: bool = True
+    audio_target: str = 'stream'
 
     def __post_init__(self) -> None:
         self.codec = normalize_video_codec(self.codec)
+        self.audio_target = normalize_audio_target(self.audio_target)
         if self.width <= 0 or self.height <= 0:
             raise ValueError('width and height must be positive integers')
         if self.fps <= 0:
@@ -628,13 +639,19 @@ class RtpMediaSender:
         mtu: int = _DEFAULT_MTU,
         speaking_flag: int = 2,
         rtcp_sender_reports: bool = True,
+        audio_connection: Optional[Any] = None,
+        audio_speaking_flag: Optional[int] = None,
     ) -> None:
         self.connection = connection
+        self.audio_connection = connection if audio_connection is None else audio_connection
         self.codec = normalize_video_codec(codec)
         self.fps = max(1, fps)
         self.mtu = mtu
         self.speaking_flag = speaking_flag
+        self.audio_speaking_flag = speaking_flag if audio_speaking_flag is None else audio_speaking_flag
         self.rtcp_sender_reports = rtcp_sender_reports
+        self._audio_encryptor: Optional[MediaTransportEncryptor] = None
+        self._audio_encryptor_key: Optional[Tuple[Tuple[int, ...], str]] = None
 
         self.video_seq = 0
         self.video_timestamp = 0
@@ -692,6 +709,26 @@ class RtpMediaSender:
             return getter()
         return None
 
+    def _get_audio_encryptor(self) -> Optional[MediaTransportEncryptor]:
+        conn = self.audio_connection
+        if conn is self.connection:
+            return self._get_encryptor()
+        getter = getattr(conn, 'get_transport_encryptor', None)
+        if getter is not None:
+            return getter()
+        secret_key = getattr(conn, 'secret_key', None)
+        mode = getattr(conn, 'mode', None)
+        if not secret_key or not mode or not isinstance(mode, str):
+            return None
+        try:
+            key_tuple = (tuple(secret_key), mode)
+        except TypeError:
+            return None
+        if self._audio_encryptor is None or self._audio_encryptor_key != key_tuple:
+            self._audio_encryptor = MediaTransportEncryptor(secret_key, mode)
+            self._audio_encryptor_key = key_tuple
+        return self._audio_encryptor
+
     def _video_payload_type(self) -> int:
         active = (getattr(self.connection, 'video_codec', None) or self.codec).upper()
         if active in VIDEO_CODEC_PROFILES:
@@ -741,7 +778,7 @@ class RtpMediaSender:
             return None
 
     def _encrypt_dave_audio(self, opus_frame: bytes) -> Optional[bytes]:
-        state = self.connection
+        state = self.audio_connection
         if state.dave_protocol_version == 0:
             return opus_frame
         session = state.dave_session
@@ -758,9 +795,10 @@ class RtpMediaSender:
             _log.debug('Skipping audio frame after DAVE encrypt error: %s', exc)
             return None
 
-    def _send_raw(self, packet: bytes) -> bool:
+    def _send_raw(self, packet: bytes, *, connection: Optional[Any] = None) -> bool:
+        target = self.connection if connection is None else connection
         try:
-            self.connection.send_packet(packet)
+            target.send_packet(packet)
             return True
         except OSError:
             with self._lock:
@@ -808,7 +846,8 @@ class RtpMediaSender:
         except Exception as exc:
             _log.debug('Failed to build RTCP sender report: %s', exc)
             return
-        if self._send_raw(packet):
+        target_conn = self.connection if is_video else self.audio_connection
+        if self._send_raw(packet, connection=target_conn):
             stat_key = 'rtcp_video_sr_sent' if is_video else 'rtcp_audio_sr_sent'
             with self._lock:
                 self.stats[stat_key] += 1
@@ -899,7 +938,7 @@ class RtpMediaSender:
         rtp_timestamp: Optional[int] = None,
         media_time_s: Optional[float] = None,
     ) -> bool:
-        encryptor = self._get_encryptor()
+        encryptor = self._get_audio_encryptor()
         if encryptor is None:
             return False
 
@@ -914,10 +953,11 @@ class RtpMediaSender:
             self.audio_timestamp = next_ts
             return False
 
+        audio_conn = self.audio_connection
         self.audio_timestamp = pkt_ts
         self.audio_seq = (self.audio_seq + 1) & 0xFFFF
-        base_header = struct.pack('>BBHII', 0x80, 0x78, self.audio_seq, pkt_ts, self.connection.ssrc)
-        ext_payload = _audio_rtp_extension_payload(self.speaking_flag, audio_level=audio_level)
+        base_header = struct.pack('>BBHII', 0x80, 0x78, self.audio_seq, pkt_ts, audio_conn.ssrc)
+        ext_payload = _audio_rtp_extension_payload(self.audio_speaking_flag, audio_level=audio_level)
         if encryptor.mode == 'aead_xchacha20_poly1305_rtpsize' and ext_payload:
             aad = _rtp_header_with_one_byte_extensions(base_header, ext_payload)
             plaintext = ext_payload + payload
@@ -926,13 +966,13 @@ class RtpMediaSender:
             plaintext = payload
 
         wire_packet = encryptor.encrypt_packet(aad, plaintext)
-        ok = self._send_raw(wire_packet)
+        ok = self._send_raw(wire_packet, connection=audio_conn)
         if ok:
             self._audio_packets_total += 1
             self._audio_bytes_total = (self._audio_bytes_total + len(wire_packet)) & 0xFFFFFFFF
             self._maybe_send_rtcp_sr(
                 encryptor,
-                self.connection.ssrc,
+                audio_conn.ssrc,
                 is_video=False,
                 rtp_timestamp=pkt_ts,
                 packets_total=self._audio_packets_total,
