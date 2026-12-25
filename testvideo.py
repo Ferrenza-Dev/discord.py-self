@@ -39,6 +39,7 @@ DEFAULT_STREAM_URL = os.environ.get('STREAM_URL', '').strip()
 DEFAULT_AUDIO_TARGET = os.environ.get('AUDIO_TARGET', 'stream').strip().lower() or 'stream'
 DEFAULT_RTCP_SR = os.environ.get('RTCP_SR', '1').strip().lower() not in ('0', 'false', 'no')
 DEFAULT_STREAM_PREVIEW = os.environ.get('STREAM_PREVIEW', '1').strip().lower() not in ('0', 'false', 'no')
+DEFAULT_HW_ACCEL = os.environ.get('HW_ACCEL', '1').strip().lower() not in ('0', 'false', 'no')
 DEFAULT_AUDIO_VISUALIZER = os.environ.get('AUDIO_VISUALIZER', 'bars').strip().lower() or 'bars'
 DEFAULT_USER_AGENT = (
     'Mozilla/5.0 (Windows NT 10.0; Win64; x64) '
@@ -105,7 +106,7 @@ STREAM_OPTIONS = discord.StreamOptions(
     bitrate_kbps=2000,
     max_bitrate_kbps=3500,
     codec='H264',
-    hardware_acceleration=False,
+    hardware_acceleration=DEFAULT_HW_ACCEL,
     include_audio=True,
     keyframe_interval_seconds=1.5,
     rtcp_sender_reports=DEFAULT_RTCP_SR,
@@ -561,11 +562,15 @@ async def _ensure_voice(ctx: commands.Context) -> discord.VideoVoiceClient | Non
 
 @bot.event
 async def on_ready() -> None:
+    from discord.video_player import _detect_hardware_h264_encoder
+
+    hw_enc = _detect_hardware_h264_encoder() if STREAM_OPTIONS.hardware_acceleration else None
+    enc_label = f'{hw_enc} (auto)' if hw_enc else f'libx264 ({STREAM_OPTIONS.encoder_preset}/{STREAM_OPTIONS.video_profile})'
     print(f'Ready as {bot.user} ({bot.user.id if bot.user else "?"})')
     print(
-        f'Config: {STREAM_OPTIONS.encoder_preset}/{STREAM_OPTIONS.video_profile} | '
-        f'auto_bitrate={STREAM_OPTIONS.auto_bitrate} | RTCP_SR={STREAM_OPTIONS.rtcp_sender_reports} | '
-        f'preview={STREAM_OPTIONS.stream_preview} | visualizer={STREAM_OPTIONS.audio_visualizer}'
+        f'Config: encoder={enc_label} | auto_bitrate={STREAM_OPTIONS.auto_bitrate} | '
+        f'RTCP_SR={STREAM_OPTIONS.rtcp_sender_reports} | preview={STREAM_OPTIONS.stream_preview} | '
+        f'visualizer={STREAM_OPTIONS.audio_visualizer}'
     )
     if DEFAULT_STREAM_URL:
         print(f'Default stream URL: {DEFAULT_STREAM_URL}')

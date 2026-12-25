@@ -89,9 +89,16 @@ _NTP_EPOCH_OFFSET = 2208988800
 _RTP_VIDEO_CLOCK_RATE = 90000
 _RTP_AUDIO_CLOCK_RATE = 48000
 _DEFAULT_MTU = 1200
-_VIDEO_EXTENSION_PREAMBLE = b'\xbe\xde\x00\x01'
-# One-byte header extension (id=5, L=1 -> 2 bytes) padded to 32 bits for Discord rtpsize transport.
-_VIDEO_EXTENSION_PAYLOAD = b'\x51\x00\x00\x00'
+_VIDEO_EXTENSION_PREAMBLE = b'\xbe\xde\x00\x02'
+# One-byte header extensions: id=3 abs-send-time (3B) + id=5 transport-wide-cc (2B), padded to 8B.
+_VIDEO_EXTENSION_PAYLOAD = b'\x32\x00\x00\x00\x51\x00\x00\x00'
+_HW_ENCODER_LOCK = threading.Lock()
+_HW_ENCODER_CACHE: Dict[str, Optional[str]] = {}
+_HW_ENCODER_CANDIDATES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ('h264_nvenc', ('-preset', 'p1', '-tune', 'll', '-rc', 'cbr', '-zerolatency', '1', '-aud', '1')),
+    ('h264_qsv', ('-preset', 'veryfast', '-low_power', '0', '-look_ahead', '0')),
+    ('h264_amf', ('-usage', 'ultralowlatency', '-quality', 'speed', '-rc', 'cbr')),
+)
 _NETWORK_PREFIXES = ('http://', 'https://', 'rtsp://', 'rtsps://', 'rtmp://', 'rtmps://', 'udp://', 'tcp://')
 _PLAYLIST_URL_RE = re.compile(r'\.(?:m3u8?|mpd)(?:$|[?#])', re.IGNORECASE)
 _VIDEO_QUEUE_MAXSIZE = 150
@@ -263,6 +270,126 @@ def _release_high_res_timer() -> None:
 def _is_network_source(source: str) -> bool:
     lower = source.lower()
     return lower.startswith(_NETWORK_PREFIXES)
+
+
+def _build_video_extension_payload(twcc_seq: int) -> bytes:
+    """Build RFC 5285 one-byte extensions for Discord video: abs-send-time (id=3) and TWCC (id=5)."""
+    abs_ts = int((time.time() % 64.0) * (1 << 18)) & 0xFFFFFF
+    return bytes((0x32,)) + abs_ts.to_bytes(3, 'big') + struct.pack('>BHB', 0x51, twcc_seq & 0xFFFF, 0x00)
+
+
+def _parse_twcc_feedback(body: bytes) -> Tuple[int, int]:
+    """Return ``(received_count, lost_count)`` from an RFC draft-holmer TWCC RTCP packet body."""
+    if len(body) < 14:
+        return 0, 0
+    pkt_count = struct.unpack_from('>H', body, 6)[0]
+    if pkt_count == 0:
+        return 0, 0
+    remaining = pkt_count
+    received = 0
+    lost = 0
+    off = 12
+    while remaining > 0 and off + 2 <= len(body):
+        chunk = struct.unpack_from('>H', body, off)[0]
+        off += 2
+        if (chunk & 0x8000) == 0:
+            # Run-length chunk: 2-bit status, 13-bit count.
+            status = (chunk >> 13) & 0x3
+            run_len = min(remaining, chunk & 0x1FFF)
+            if run_len == 0:
+                break
+            if status in (1, 2):
+                received += run_len
+            else:
+                lost += run_len
+            remaining -= run_len
+        elif (chunk & 0x4000) == 0:
+            # Status vector chunk: 14 x 1-bit symbols.
+            take = min(remaining, 14)
+            for idx in range(take):
+                sym = (chunk >> (13 - idx)) & 0x1
+                if sym:
+                    received += 1
+                else:
+                    lost += 1
+            remaining -= take
+        else:
+            # Status vector chunk: 7 x 2-bit symbols.
+            take = min(remaining, 7)
+            for idx in range(take):
+                sym = (chunk >> (12 - idx * 2)) & 0x3
+                if sym in (1, 2):
+                    received += 1
+                else:
+                    lost += 1
+            remaining -= take
+    return received, lost
+
+
+def _detect_hardware_h264_encoder(ffmpeg_executable: str = 'ffmpeg') -> Optional[str]:
+    """Detect and smoke-test a usable GPU H.264 encoder, returning None if unavailable."""
+    with _HW_ENCODER_LOCK:
+        if ffmpeg_executable in _HW_ENCODER_CACHE:
+            return _HW_ENCODER_CACHE[ffmpeg_executable]
+
+    try:
+        listed = subprocess.run(
+            [ffmpeg_executable, '-hide_banner', '-encoders'],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=5,
+            check=False,
+        )
+        encoder_text = listed.stdout.decode('utf-8', 'replace') if listed.returncode == 0 else ''
+    except (OSError, subprocess.SubprocessError):
+        encoder_text = ''
+
+    detected: Optional[str] = None
+    for name, flags in _HW_ENCODER_CANDIDATES:
+        if name not in encoder_text:
+            continue
+        cmd = [
+            ffmpeg_executable,
+            '-hide_banner',
+            '-loglevel',
+            'error',
+            '-f',
+            'lavfi',
+            '-i',
+            'color=c=black:s=256x144:r=25',
+            '-frames:v',
+            '1',
+            '-vf',
+            'format=yuv420p',
+            '-c:v',
+            name,
+            *flags,
+            '-profile:v',
+            'main',
+            '-bf',
+            '0',
+            '-f',
+            'h264',
+            '-',
+        ]
+        try:
+            probe = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8, check=False)
+            if probe.returncode == 0:
+                detected = name
+                break
+        except (OSError, subprocess.SubprocessError):
+            continue
+
+    with _HW_ENCODER_LOCK:
+        _HW_ENCODER_CACHE[ffmpeg_executable] = detected
+    return detected
+
+
+def _hw_encoder_flags(name: str) -> Tuple[str, ...]:
+    for cand, flags in _HW_ENCODER_CANDIDATES:
+        if cand == name:
+            return flags
+    return ()
 
 
 def _recommended_bitrate_kbps(width: int, height: int, fps: float) -> Tuple[int, int]:
@@ -784,6 +911,7 @@ class RtpMediaSender:
         self.video_seq = 0
         self.video_timestamp = 0
         self.vp8_picture_id = 0
+        self.twcc_seq = 0
         self.rtx_seq = 0
         self.audio_seq = 0
         self.audio_timestamp = 0
@@ -822,6 +950,9 @@ class RtpMediaSender:
             'rtcp_last_pt': 0,
             'rtcp_last_fmt': 0,
             'rtcp_nack_other_ssrc': 0,
+            'twcc_reports_received': 0,
+            'twcc_packets_received': 0,
+            'twcc_packets_lost': 0,
             'dave_encrypted_video_frames': 0,
             'dave_encrypted_audio_frames': 0,
             'dave_skipped_errors': 0,
@@ -939,8 +1070,11 @@ class RtpMediaSender:
         rtp_header = struct.pack('>BBHII', byte0, byte1, rtx_seq, orig_ts & 0xFFFFFFFF, rtx_ssrc)
         osn_payload = struct.pack('>H', orig_seq & 0xFFFF) + rtp_payload
         if use_ext:
+            with self._lock:
+                self.twcc_seq = (self.twcc_seq + 1) & 0xFFFF
+                twcc_seq = self.twcc_seq
             aad = rtp_header + _VIDEO_EXTENSION_PREAMBLE
-            plaintext = _VIDEO_EXTENSION_PAYLOAD + osn_payload
+            plaintext = _build_video_extension_payload(twcc_seq) + osn_payload
         else:
             aad = rtp_header
             plaintext = osn_payload
@@ -963,6 +1097,14 @@ class RtpMediaSender:
             if media_ssrc == self._video_ssrc():
                 with self._lock:
                     self.stats['rtcp_pli_received'] += 1
+            return
+        if pt == 205 and fmt == 15:
+            rec, lost = _parse_twcc_feedback(body)
+            if rec or lost:
+                with self._lock:
+                    self.stats['twcc_reports_received'] += 1
+                    self.stats['twcc_packets_received'] += rec
+                    self.stats['twcc_packets_lost'] += lost
             return
         if pt != 205 or fmt != 1:
             return
@@ -1241,8 +1383,11 @@ class RtpMediaSender:
             rtp_header = struct.pack('>BBHII', byte0, byte1, self.video_seq, frame_ts, ssrc)
 
             if use_ext:
+                with self._lock:
+                    self.twcc_seq = (self.twcc_seq + 1) & 0xFFFF
+                    twcc_seq = self.twcc_seq
                 aad = rtp_header + _VIDEO_EXTENSION_PREAMBLE
-                plaintext = _VIDEO_EXTENSION_PAYLOAD + rtp_payload
+                plaintext = _build_video_extension_payload(twcc_seq) + rtp_payload
             else:
                 aad = rtp_header
                 plaintext = rtp_payload
@@ -1670,10 +1815,15 @@ class FFmpegMediaStreamer:
                 ]
             )
         else:
-            encoder = 'h264_nvenc' if opts.hardware_acceleration else 'libx264'
+            hw_encoder = (
+                _detect_hardware_h264_encoder(opts.ffmpeg_executable)
+                if opts.hardware_acceleration
+                else None
+            )
+            encoder = hw_encoder or 'libx264'
             args.extend(['-c:v', encoder])
-            if opts.hardware_acceleration:
-                args.extend(['-preset', 'p1', '-tune', 'll'])
+            if hw_encoder is not None:
+                args.extend(_hw_encoder_flags(hw_encoder))
             else:
                 args.extend(
                     [
@@ -1701,10 +1851,11 @@ class FFmpegMediaStreamer:
                     str(gop),
                     '-keyint_min',
                     str(gop),
-                    '-f',
-                    'h264',
                 ]
             )
+            if hw_encoder in ('h264_qsv', 'h264_amf'):
+                args.extend(['-bsf:v', 'h264_metadata=aud=insert'])
+            args.extend(['-f', 'h264'])
 
         if opts.extra_video_options:
             args.extend(opts.extra_video_options)

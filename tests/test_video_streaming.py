@@ -975,16 +975,42 @@ class VideoStreamingTests(unittest.TestCase):
         self.assertEqual(sender.stats['rtx_packets_sent'], 2)
         self.assertEqual(len(sent), 2)
 
-        # Verify RTX header uses rtx_ssrc=1002, rtx_pt=102, and carries the 2-byte OSN prefix inside the payload.
+        # Verify RTX header uses rtx_ssrc=1002, rtx_pt=102, dynamic id=3/id=5 extensions, and 2-byte OSN prefix.
+        seen_twcc: list[int] = []
         for expected_osn, wire in zip((1, 2), sent):
             rtx_hdr = wire[:16]
             _, b1, _, ts, ssrc = struct.unpack('>BBHII', rtx_hdr[:12])
+            self.assertEqual(rtx_hdr[12:16], b'\xbe\xde\x00\x02')
             self.assertEqual(b1 & 0x7F, 102)
             self.assertEqual(ts, 3600)
             self.assertEqual(ssrc, 1002)
             plaintext = enc.decrypt_packet(rtx_hdr, wire[16:])
-            osn = struct.unpack_from('>H', plaintext, 4)[0]
+            self.assertEqual(plaintext[0], 0x32)
+            self.assertEqual(plaintext[4], 0x51)
+            seen_twcc.append(struct.unpack_from('>H', plaintext, 5)[0])
+            osn = struct.unpack_from('>H', plaintext, 8)[0]
             self.assertEqual(osn, expected_osn)
+        self.assertEqual(seen_twcc[1], (seen_twcc[0] + 1) & 0xFFFF)
+
+    def test_twcc_feedback_parser_and_hw_encoder_fallback(self) -> None:
+        from discord.video_player import _detect_hardware_h264_encoder, _parse_twcc_feedback
+
+        # Run-length chunk: 4 received (status=1), 2 lost (status=0).
+        rl_body = struct.pack('>IHH', 1001, 10, 6) + b'\x00\x00\x00\x01' + struct.pack('>HH', (1 << 13) | 4, 2)
+        self.assertEqual(_parse_twcc_feedback(rl_body), (4, 2))
+
+        # 1-bit status vector chunk: 10110 -> 3 received, 2 lost.
+        vec = 0x8000 | (0b10110 << 9)
+        vec_body = struct.pack('>IHH', 1001, 20, 5) + b'\x00\x00\x00\x02' + struct.pack('>H', vec)
+        self.assertEqual(_parse_twcc_feedback(vec_body), (3, 2))
+
+        # Non-existent ffmpeg binary falls back cleanly to None (so caller uses libx264).
+        self.assertIsNone(_detect_hardware_h264_encoder('__missing_ffmpeg_binary__'))
+        sender = RtpMediaSender(object(), codec='H264', fps=30)
+        opts = StreamOptions(hardware_acceleration=True, ffmpeg_executable='__missing_ffmpeg_binary__')
+        streamer = FFmpegMediaStreamer('https://example.com/live.m3u8', sender, opts)
+        cmd = streamer._build_video_cmd(is_network=True)
+        self.assertEqual(cmd[cmd.index('-c:v') + 1], 'libx264')
 
     def test_superfast_main_and_auto_bitrate_scaling(self) -> None:
         defaults = StreamOptions()
