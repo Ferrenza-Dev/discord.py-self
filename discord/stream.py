@@ -670,4 +670,5 @@ class StreamProtocol:
         currently alive stream clients. Failure to clean-up will cause subsequent
         connections to report that the stream client is still connected.
         """
-        self.client._connection._remove_stream_client(self.stream_key)
+        if self.client._connection._get_stream_client(self.stream_key) is self:
+            self.client._connection._remove_stream_client(self.stream_key)

@@ -2764,7 +2764,10 @@ class Connectable(Protocol):
             )
         except asyncio.TimeoutError:
             try:
-                await voice.disconnect(force=True)
+                if isinstance(voice, VoiceClient):
+                    await voice.disconnect(force=True, wait=False)
+                else:
+                    await voice.disconnect(force=True)
             except Exception:
                 pass  # We don't care if disconnect failed because connection failed
             raise  # Re-raise

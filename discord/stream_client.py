@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import struct
+import time
 from typing import Any, Callable, Dict, Optional, Tuple, TYPE_CHECKING, TypeVar
 
 from .enums import StreamDeleteReason
@@ -75,6 +76,7 @@ __all__ = (
 )
 
 _log = logging.getLogger(__name__)
+_LAST_PREVIEW_UPLOAD_BY_KEY: Dict[str, float] = {}
 ST = TypeVar('ST', bound=StreamProtocol)
 
 
@@ -764,15 +766,24 @@ class StreamClient(StreamProtocol):
                 if not jpeg:
                     await asyncio.sleep(min(5.0, interval_s))
                     continue
-                if self._last_preview_upload_mono is not None:
-                    elapsed = self.loop.time() - self._last_preview_upload_mono
+                raw_key = getattr(self.stream, 'key', None)
+                preview_key = str(raw_key) if raw_key is not None else ''
+                last_upload = self._last_preview_upload_mono
+                shared_last = _LAST_PREVIEW_UPLOAD_BY_KEY.get(preview_key) if preview_key else None
+                if shared_last is not None:
+                    last_upload = shared_last if last_upload is None else max(last_upload, shared_last)
+                if last_upload is not None:
+                    elapsed = time.monotonic() - last_upload
                     if elapsed < 60.0:
                         await asyncio.sleep(60.0 - elapsed)
                         if self._streamer is not streamer or not streamer.is_running() or not self.is_connected():
                             break
                 try:
                     await self.stream.create_preview(jpeg)
-                    self._last_preview_upload_mono = self.loop.time()
+                    now_mono = time.monotonic()
+                    self._last_preview_upload_mono = now_mono
+                    if preview_key:
+                        _LAST_PREVIEW_UPLOAD_BY_KEY[preview_key] = now_mono
                     _log.debug('Uploaded Go Live stream preview (%d bytes).', len(jpeg))
                 except Exception as exc:
                     status = getattr(exc, 'status', None)
@@ -781,6 +792,8 @@ class StreamClient(StreamProtocol):
                         break
                     _log.debug('Failed to upload Go Live stream preview: %s', exc)
                     if status == 429:
+                        if preview_key:
+                            _LAST_PREVIEW_UPLOAD_BY_KEY[preview_key] = time.monotonic()
                         await asyncio.sleep(max(interval_s, 60.0))
         except asyncio.CancelledError:
             return

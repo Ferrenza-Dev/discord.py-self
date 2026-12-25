@@ -403,7 +403,8 @@ class VoiceProtocol:
         connections to report that it's still connected.
         """
         key_id, _ = self.channel._get_voice_client_key()
-        self.client._connection._remove_voice_client(key_id)
+        if self.client._connection._get_voice_client(key_id) is self:
+            self.client._connection._remove_voice_client(key_id)
 
 
 class VoiceClient(VoiceProtocol):
@@ -570,13 +571,13 @@ class VoiceClient(VoiceProtocol):
         ws = self._connection.ws
         return float('inf') if not ws else ws.average_latency
 
-    async def disconnect(self, *, force: bool = False) -> None:
+    async def disconnect(self, *, force: bool = False, wait: bool = True) -> None:
         """|coro|
 
         Disconnects this voice client from voice.
         """
         self.stop()
-        await self._connection.disconnect(force=force, wait=True)
+        await self._connection.disconnect(force=force, wait=wait)
         self.cleanup()
 
     async def move_to(self, channel: Optional[abc.Snowflake], *, timeout: Optional[float] = 30.0) -> None:

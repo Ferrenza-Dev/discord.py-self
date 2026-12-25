@@ -27,6 +27,7 @@ from __future__ import annotations
 import select
 import socket
 import asyncio
+import errno
 import logging
 import threading
 import uuid
@@ -158,8 +159,9 @@ class SocketReader(threading.Thread):
                     data = self.state.socket.recv(2048)
                 except BlockingIOError:
                     break
-                except OSError:
-                    _log.debug('Error reading from socket in %s, this should be safe to ignore.', self, exc_info=True)
+                except OSError as exc:
+                    if exc.errno != errno.EBADF:
+                        _log.debug('Error reading from socket in %s, this should be safe to ignore.', self, exc_info=True)
                     break
                 else:
                     for cb in self._callbacks:
@@ -428,10 +430,11 @@ class VoiceConnectionState:
                 self._expecting_disconnect = False
             else:
                 _log.debug('We were externally disconnected from voice.')
-                await self.disconnect()
+                await self.disconnect(send_leave=False)
 
             return
 
+        self._disconnected.clear()
         channel_id = int(channel_id)
         self.session_id = data['session_id']
 
@@ -561,7 +564,8 @@ class VoiceConnectionState:
             await self._connect(*args)
         except asyncio.CancelledError:
             _log.debug('Cancelling voice connection.')
-            await self.soft_disconnect()
+            if self.state is not ConnectionFlowState.disconnected:
+                await self.soft_disconnect()
             raise
         except asyncio.TimeoutError:
             _log.info('Timed out connecting to voice.')
@@ -620,12 +624,22 @@ class VoiceConnectionState:
         if not self._runner:
             self._runner = self.voice_client.loop.create_task(self._poll_voice_ws(reconnect), name='Voice websocket poller')
 
-    async def disconnect(self, *, force: bool = True, cleanup: bool = True, wait: bool = False) -> None:
+    async def disconnect(
+        self, *, force: bool = True, cleanup: bool = True, wait: bool = False, send_leave: bool = True
+    ) -> None:
         if not force and not self.is_connected():
             return
 
         try:
-            await self._voice_disconnect()
+            if send_leave and self.state is not ConnectionFlowState.disconnected:
+                await self._voice_disconnect()
+            self.state = ConnectionFlowState.disconnected
+            if self._connector and asyncio.current_task() is not self._connector:
+                self._connector.cancel()
+                self._connector = None
+            if self._runner and not self._inside_runner():
+                self._runner.cancel()
+                self._runner = None
             if self.ws:
                 await self.ws.close()
         except Exception:
@@ -650,7 +664,7 @@ class VoiceConnectionState:
             self.port = MISSING
 
             # Skip this part if disconnect was called from the poll loop task
-            if wait and not self._inside_runner():
+            if wait and not self._inside_runner() and not self._disconnected.is_set():
                 # Wait for the voice_state_update event confirming the bot left the voice channel.
                 # This prevents a race condition caused by disconnecting and immediately connecting again.
                 # The new VoiceConnectionState object receives the voice_state_update event containing channel=None while still
@@ -851,7 +865,7 @@ class VoiceConnectionState:
                         # This condition is a race between the main ws event and the voice ws closing
                         if self._disconnected.is_set():
                             _log.info('Disconnected from voice by Discord, close code %d.', code)
-                            await self.disconnect()
+                            await self.disconnect(send_leave=False)
                             break
 
                         # We may have been moved to a different channel
